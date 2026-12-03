@@ -289,20 +289,23 @@ if(VSD_BUILD_EXAMPLES)
     # library only through DYLD_LIBRARY_PATH, so the test is given its folder.
     add_test(NAME offscreen_validation COMMAND vsd_offscreen --strict-validation)
     set_tests_properties(offscreen_validation PROPERTIES SKIP_RETURN_CODE 77)
-    # One shadow light: its six cube faces fit one multiview pass, so this runs
+    # One shadow light: its six cube faces fit one multiview pass, so these run
     # the multiview shadow path where the device has it. On a CPU device (the
-    # lavapipe Linux CI uses) vsd turns multiview off, and this checks that the
-    # per-face fallback draws instead.
-    add_test(NAME offscreen_one_shadow
+    # lavapipe Linux CI uses) vsd turns multiview off, and they check that the
+    # per-face fallback draws instead. The plain one runs where the layer is
+    # missing too.
+    add_test(NAME offscreen_one_shadow COMMAND vsd_offscreen --shadow-lights 1)
+    add_test(NAME offscreen_one_shadow_validation
              COMMAND vsd_offscreen --shadow-lights 1 --strict-validation)
-    set_tests_properties(offscreen_one_shadow PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(offscreen_one_shadow offscreen_one_shadow_validation
+                         PROPERTIES SKIP_RETURN_CODE 77)
     if(APPLE)
         find_library(VSD_VALIDATION_LAYER_LIBRARY VkLayer_khronos_validation)
         if(VSD_VALIDATION_LAYER_LIBRARY)
             get_filename_component(VSD_VALIDATION_LAYER_DIR
                                    "${VSD_VALIDATION_LAYER_LIBRARY}" DIRECTORY)
-            set_tests_properties(offscreen_validation PROPERTIES
-                ENVIRONMENT "DYLD_LIBRARY_PATH=${VSD_VALIDATION_LAYER_DIR}")
+            set_tests_properties(offscreen_validation offscreen_one_shadow_validation
+                PROPERTIES ENVIRONMENT "DYLD_LIBRARY_PATH=${VSD_VALIDATION_LAYER_DIR}")
         endif()
     endif()
 endif()

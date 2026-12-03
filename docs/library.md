@@ -337,7 +337,9 @@ An adopted device needs an instance created for Vulkan 1.1 or later and the
 that feature or when the family has no graphics. It uses `independentBlend`,
 `samplerAnisotropy` and multiview when you enabled them and goes without when
 you did not (without multiview the shadow pass draws each cube face in its own
-pass). On a portability driver such as MoltenVK, enable
+pass). On a CPU device (`VK_PHYSICAL_DEVICE_TYPE_CPU`, such as lavapipe) it
+never uses multiview, enabled or not: Mesa's lavapipe crashes on the multiview
+shadow pass. On a portability driver such as MoltenVK, enable
 `VK_KHR_portability_subset` as the spec requires. The queue is used during
 construction and by `render()`; don't use it from another thread meanwhile.
 
