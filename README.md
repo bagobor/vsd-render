@@ -85,13 +85,16 @@ program built on it, with JSON scenes, an ImGui panel and a browser version.
 
 Requirements:
 
-- CMake 3.21+, and a C++23 compiler: GCC 13+, Clang 17+ or MSVC 19.35+.
+- CMake 3.24+, and a C++23 compiler: GCC 13+, Clang 17+ or MSVC 19.35+.
 - The Vulkan headers and loader. The renderer needs the `imageCubeArray`
-  device feature; MoltenVK works on macOS.
-- `slangc`, the [Slang](https://github.com/shader-slang/slang) compiler. CMake
-  looks on `PATH`, then under `$SLANG_ROOT/bin` and `$VULKAN_SDK/bin`; if it is
-  still missing, the pinned prebuilt release is downloaded into the build tree
-  and checksum-verified. `-DSLANGC_EXE=/path/to/slangc` uses another.
+  device feature and 18 sampled images per fragment stage; MoltenVK works on
+  macOS.
+- [slang-effects](https://github.com/bagobor/slang-effects), fetched at a
+  pinned commit: its `sfxc` cooks `shaders/vsd.slang` into shader packages and
+  `sfx::vk` builds the pipelines from them. `sfxc` needs the
+  [Slang](https://github.com/shader-slang/slang) SDK: `-DSLANG_ROOT=<sdk>`, or
+  the pinned prebuilt release is downloaded into the build tree and
+  checksum-verified.
 
 GLM, nlohmann/json, cgltf, stb_image, cpp-props-nonintrusive and meshoptimizer
 are found or fetched at pinned versions; GLFW too, for the examples.

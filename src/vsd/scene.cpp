@@ -1015,21 +1015,6 @@ void pushModelMatrixAttributes(std::vector<VkVertexInputAttributeDescription>& o
 
 }  // namespace
 
-std::vector<VkVertexInputBindingDescription> vertexBindingsFor(
-    const std::vector<VkVertexInputAttributeDescription>& attributes) {
-    const auto all = vertexBindingDescriptions();
-    std::vector<VkVertexInputBindingDescription> used;
-    for (const VkVertexInputBindingDescription& binding : all) {
-        const bool referenced =
-            std::any_of(attributes.begin(), attributes.end(),
-                        [&](const VkVertexInputAttributeDescription& attribute) {
-                            return attribute.binding == binding.binding;
-                        });
-        if (referenced) used.push_back(binding);
-    }
-    return used;
-}
-
 std::vector<VkVertexInputAttributeDescription> allVertexAttributeDescriptions() {
     std::vector<VkVertexInputAttributeDescription> attributes;
     attributes.push_back({0, 0, VK_FORMAT_R32G32B32_SFLOAT,

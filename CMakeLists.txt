@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.24)
 project(vsd_render LANGUAGES CXX)
 
 # vsd::render, a Vulkan renderer for meshes with materials (docs/library.md).
@@ -83,56 +83,40 @@ if(VSD_SAMPLE_MODELS)
 endif()
 endif()
 
-# ------------------------------------------------------------ shader compiling
-# Shaders are written in Slang (https://github.com/shader-slang/slang) and
-# compiled to SPIR-V. Each .slang file holds both its vertex and fragment entry
-# point and emits a single SPIR-V module containing both.
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Slang.cmake)
+# ------------------------------------------------------------- shader cooking
+# Every pass is written in Slang (https://github.com/shader-slang/slang) in
+# shaders/vsd.slang, with slang-effects attributes saying which passes each
+# entry point belongs to and what fixed-function state they draw with. sfxc
+# cooks it into a package: SPIR-V, descriptor bindings, vertex inputs and
+# state, which the renderer builds its pipelines from.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/SlangEffects.cmake)
 
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
 
-set(SLANGC_FLAGS
-    -target spirv
-    -profile spirv_1_3
-    -matrix-layout-column-major
-    -fvk-use-entrypoint-name
-    # [[technique(...)]] is not a Slang attribute; cmake/ExtractTechniques.cmake
-    # reads it and validates every [[...]] attribute in its place.
-    -warnings-disable 31000
-    -O2)
-
-# Compiles one .slang file to <out_name>.spv, plus the <out_name>.techniques
-# manifest extracted from its [[technique(...)]] annotations. Extra arguments
-# are passed to slangc, which is how the no-multiview variant is produced.
-macro(add_slang_shader OUT_NAME SRC_NAME)
-    set(_spv "${SHADER_OUT_DIR}/${OUT_NAME}.spv")
-    set(_manifest "${SHADER_OUT_DIR}/${OUT_NAME}.techniques")
+# Cooks shaders/<SRC_NAME> into <OUT_NAME>.sfxpkg. Extra arguments go to sfxc,
+# which is how the no-multiview variant is produced. Matrices are column-major,
+# as glm writes them.
+macro(add_effect OUT_NAME SRC_NAME)
+    set(_pkg "${SHADER_OUT_DIR}/${OUT_NAME}.sfxpkg")
     set(_src "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SRC_NAME}")
-    set(_extractor "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ExtractTechniques.cmake")
     add_custom_command(
-        OUTPUT ${_spv}
-        COMMAND ${SLANGC_EXE} ${_src} ${SLANGC_FLAGS} ${ARGN} -o ${_spv}
-        DEPENDS ${_src}
-        COMMENT "slangc ${SRC_NAME} -> ${OUT_NAME}.spv"
+        OUTPUT ${_pkg}
+        COMMAND sfxc -O2 -matrix-layout-column-major --target spirv ${ARGN} "${_src}" -o "${_pkg}" --depfile "${_pkg}.d"
+        DEPENDS sfxc "${_src}"
+        DEPFILE "${_pkg}.d"
+        COMMENT "sfxc ${SRC_NAME} -> ${OUT_NAME}.sfxpkg"
         VERBATIM)
-    add_custom_command(
-        OUTPUT ${_manifest}
-        COMMAND ${CMAKE_COMMAND} -DSLANG_SOURCE=${_src} -DMANIFEST_OUT=${_manifest}
-                -P ${_extractor}
-        DEPENDS ${_src} ${_extractor}
-        COMMENT "techniques ${SRC_NAME} -> ${OUT_NAME}.techniques"
-        VERBATIM)
-    list(APPEND SPV_FILES ${_spv} ${_manifest})
+    list(APPEND SHADER_PACKAGES ${_pkg})
 endmacro()
 
-# Every technique lives in one .slang file.
-set(SPV_FILES "")
-add_slang_shader(vsd vsd.slang)
-# Same source without the SV_ViewID entry point, for devices lacking multiview.
-add_slang_shader(vsd_single vsd.slang -DVSD_NO_MULTIVIEW)
+# Every pass lives in one .slang file.
+set(SHADER_PACKAGES "")
+add_effect(vsd vsd.slang)
+# Same source without the SV_ViewID entry points, for devices lacking multiview.
+add_effect(vsd_single vsd.slang -DVSD_NO_MULTIVIEW)
 
-add_custom_target(vsd_shaders DEPENDS ${SPV_FILES})
+add_custom_target(vsd_shaders DEPENDS ${SHADER_PACKAGES})
 
 # Same warnings everywhere this project compiles its own code.
 function(vsd_warnings target)
@@ -159,7 +143,6 @@ add_library(vsd_render STATIC
     src/vsd/gltf_animation.cpp
     src/vsd/texture_loader.cpp
     src/vsd/model_builder.cpp
-    src/vsd/shader_catalog.cpp
     src/vsd/camera.cpp
     src/vsd/picking.cpp
     src/vsd/properties.cpp
@@ -175,7 +158,7 @@ target_compile_features(vsd_render PUBLIC cxx_std_20)
 set_target_properties(vsd_render PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 target_link_libraries(vsd_render
     PUBLIC  Vulkan::Vulkan glm::glm props::props
-    PRIVATE nlohmann_json::nlohmann_json cgltf stb_image meshoptimizer)
+    PRIVATE nlohmann_json::nlohmann_json cgltf stb_image meshoptimizer sfx::vk)
 # The build-tree shader directory is the fallback when Config::shaderDir and
 # $VSD_SHADER_DIR are both empty, which is what makes a plain add_subdirectory
 # work with no setup.
@@ -192,10 +175,10 @@ if(VSD_ASSET_DIR)
 endif()
 vsd_warnings(vsd_render)
 
-# Where the compiled shaders land, for a parent project that ships them.
+# Where the cooked shader packages land, for a parent project that ships them.
 set(VSD_SHADER_DIR "${SHADER_OUT_DIR}" CACHE INTERNAL "vsd::render's compiled shaders")
 
-# Copies the compiled shaders into a `shaders` directory next to `target`'s
+# Copies the cooked shader packages into a `shaders` directory next to `target`'s
 # binary after every build, for a program that has to run away from this build
 # tree. Point Config::shaderDir at it (or rely on the ./shaders fallback when
 # the program runs from its own directory).

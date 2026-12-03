@@ -6,14 +6,21 @@
 #include "device.hpp"
 #include "frame_types.hpp"
 #include "scene.hpp"
-#include "shader_catalog.hpp"
 #include "swapchain.hpp"
 
 #include <array>
 #include <functional>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace sfx::vk {
+class Effect;
+struct PassLayout;
+}  // namespace sfx::vk
 
 namespace vsd {
 
@@ -225,8 +232,8 @@ public:
     };
     GpuTimings gpuTimings() const;
 
-    // Technique names discovered in the shader module, for reporting.
-    std::vector<std::string> shaderTechniques() const { return shaders_->techniqueNames(); }
+    // Technique names in the cooked shader package, for reporting.
+    std::vector<std::string> shaderTechniques() const;
 
     const SceneData& scene() const { return scene_; }
 
@@ -413,12 +420,15 @@ private:
         bool operator==(const TapKey&) const = default;
     };
 
-    // Techniques sharing one descriptor set layout; see createDescriptors().
-    // With depth of field the list grows by the seven DoF techniques, and the
-    // multisampled flag picks the depth-reading variants that match
-    // depthTarget_.
-    static std::vector<std::string> sceneSetTechniques(bool withDof, bool multisampled);
-    static const std::vector<std::string>& shadowSetTechniques();
+    // The cooked package (vsd.slang), by technique name. hasPass is true for
+    // a graphics pass the package has.
+    bool hasPass(const char* technique) const;
+    const sfx::vk::PassLayout& passLayout(const char* technique);
+    // Where a global of vsd.slang ("frame.shadowCube") sits in its set.
+    uint32_t bindingOf(std::string_view name) const;
+    // Descriptors of each type in `sets`, times `copies`, for a pool.
+    std::map<VkDescriptorType, uint32_t> descriptorCounts(std::initializer_list<uint32_t> sets,
+                                                          uint32_t copies) const;
 
     void pickFormats();
     // R16_SFLOAT, else R32_SFLOAT, as a sampled colour attachment. False when
@@ -468,11 +478,7 @@ private:
     float     targetAspectRatio() const;
     // One instanced draw per primitive, over all opaque objects. `textured`
     // binds each batch's material set as it goes; the shadow pass passes false,
-    // because it shades nothing and its pipeline layout has no set 1 - and
-    // binding one there with the scene layout would be worse than wasteful.
-    // The two layouts define set 0 differently, so a bind made with one
-    // invalidates the other's set 0, and the very next shadow draw would have
-    // nothing valid bound at binding 0.
+    // because it shades nothing and reads no material.
     // `draws` is one of the culled lists below, built from scene_.opaqueBatches.
     void recordOpaque(VkCommandBuffer cmd, bool textured, const std::vector<DrawBatch>& draws);
     // Which instance buffer the recording functions should bind this frame.
@@ -519,7 +525,7 @@ private:
     void recordScreenshotCopy(VkCommandBuffer cmd, uint32_t imageIndex);
     void writeScreenshotFile();
 
-    std::unique_ptr<ShaderCatalog> shaders_;
+    std::unique_ptr<sfx::vk::Effect> effect_;
 
     const Device&  device_;
     // Null for a renderer that draws into caller images.
@@ -607,6 +613,7 @@ private:
     static constexpr uint32_t kBackdropScale = 2;
 
     VkSampler             shadowSampler_             = VK_NULL_HANDLE;
+    // The three set layouts are effect_'s: frame (0), material (1), shadow (2).
     VkDescriptorSetLayout descriptorSetLayout_       = VK_NULL_HANDLE;
     VkDescriptorSetLayout shadowDescriptorSetLayout_ = VK_NULL_HANDLE;
     // Set 1: one material's maps and the constants that go with them.
@@ -634,6 +641,7 @@ private:
     // Indexed by SceneData::textureSets; entry 0 is the untextured default.
     std::vector<VkDescriptorSet> materialSets_;
 
+    // effect_'s, as are the pipelines below.
     VkPipelineLayout scenePipelineLayout_  = VK_NULL_HANDLE;
     VkPipelineLayout shadowPipelineLayout_ = VK_NULL_HANDLE;
     // Which stages the push block was declared for. Reflected, so it follows

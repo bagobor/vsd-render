@@ -152,7 +152,7 @@ void registerConfig() {
               "label=Frost shadow radius;min=0;max=128;format=%.0f texels;fixed=1")
         .prop("shaderDir", &Config::shaderDir,
               "label=Shader directory;fixed=1;"
-              "help=Where vsd.spv and friends are. Empty searches the usual places.");
+              "help=Where vsd.sfxpkg and vsd_single.sfxpkg are. Empty searches the usual places.");
 }
 
 bool readNumber(std::string_view text, double& out) {
