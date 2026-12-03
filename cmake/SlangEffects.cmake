@@ -15,5 +15,5 @@ set(SFX_BUILD_COOKER ON)
 
 FetchContent_Declare(slang_effects
     GIT_REPOSITORY https://github.com/bagobor/slang-effects.git
-    GIT_TAG        08f4893f2f1cd359a8ad22edc1ffc10d358422fe)
+    GIT_TAG        613dd4f22e7419c82792ccbcc9f2b64f8ee881eb)
 FetchContent_MakeAvailable(slang_effects)
