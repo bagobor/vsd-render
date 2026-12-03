@@ -191,6 +191,7 @@ struct Frames {
     uint32_t             shadowCalls    = 0;
     uint32_t             shadowExpected = 0;
     bool                 shadowContextOk = true;
+    std::vector<uint8_t> shadowHooked;  // small, with that shadow draw
     std::vector<uint8_t> swapped;  // small, after Renderer::setScene(same scene)
     std::string          deviceName;
     // What the validation layer reported through vsd::Device's own messenger.
@@ -255,12 +256,18 @@ Frames renderImageMode(bool validation) {
         out.hooked = pixelsOf(smallReadback);
 
         // A shadow draw is called for every face (or once with multiview) with
-        // the cube's matrices; drawing nothing, it changes nothing.
+        // the cube's matrices. It draws nothing but leaves a 1x1 viewport and
+        // scissor behind; the renderer must put its own back before the glass
+        // casters, so the frame is unchanged.
         const vsd::Renderer::ShadowDrawTarget shadowTarget = renderer.shadowDrawTarget();
         out.shadowExpected = shadowTarget.multiview ? 1u : shadowTarget.viewCount;
-        renderer.setShadowDraw([&out, shadowTarget](VkCommandBuffer,
+        renderer.setShadowDraw([&out, shadowTarget](VkCommandBuffer shadowCmd,
                                                     const vsd::Renderer::ShadowDrawContext& c) {
             ++out.shadowCalls;
+            const VkViewport tiny{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+            const VkRect2D   tinyScissor{{0, 0}, {1, 1}};
+            vkCmdSetViewport(shadowCmd, 0, 1, &tiny);
+            vkCmdSetScissor(shadowCmd, 0, 1, &tinyScissor);
             const bool viewOk = shadowTarget.multiview ? c.view == UINT32_MAX
                                                        : c.view < shadowTarget.viewCount;
             if (!viewOk || c.viewCount != shadowTarget.viewCount || !c.faceViewProj ||
@@ -272,6 +279,10 @@ Frames renderImageMode(bool validation) {
         renderer.render(frameAt(0, out.smallExtent), {smallImage.handle, smallImage.view});
         renderer.finish();
         renderer.setShadowDraw(nullptr);
+        cmd = device.beginOneTimeCommands();
+        recordCopy(cmd, smallImage, smallReadback, out.smallExtent);
+        device.endOneTimeCommands(cmd);
+        out.shadowHooked = pixelsOf(smallReadback);
 
         // The same scene again through setScene(): the same pixels.
         renderer.setScene(buildScene());
@@ -721,8 +732,12 @@ int main(int argc, char** argv) {
         }
         std::cout << "setShadowDraw(): " << image.shadowCalls << "/" << image.shadowExpected
                   << " calls" << (image.shadowContextOk ? "" : ", bad context") << "\n";
-        if (image.shadowCalls != image.shadowExpected || !image.shadowContextOk) {
-            std::cerr << "FAIL: the shadow draw was not called once per shadow pass\n";
+        const bool shadowUnchanged = image.shadowHooked == image.small;
+        if (!shadowUnchanged) std::cout << "setShadowDraw(): the frame CHANGED\n";
+        if (image.shadowCalls != image.shadowExpected || !image.shadowContextOk ||
+            !shadowUnchanged) {
+            std::cerr << "FAIL: the shadow draw was not called once per shadow pass, "
+                         "or the renderer did not restore its state after it\n";
             ++failures;
         }
         const bool sameAfterSwap = image.swapped == image.small;

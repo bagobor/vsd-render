@@ -2170,7 +2170,8 @@ uint32_t Renderer::triangleCount() const {
     for (const TransparentInstance& instance : scene_.transparentInstances) {
         total += scene_.triangleCountFor(instance.mesh);
     }
-    return total + scene_.triangleCountFor(meshIdFor(Primitive::Box));  // light marker
+    if (config_.lightMarkers) total += scene_.triangleCountFor(meshIdFor(Primitive::Box));
+    return total;
 }
 
 void Renderer::requireLiveInstances(const char* call) const {

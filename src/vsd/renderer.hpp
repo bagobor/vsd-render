@@ -141,7 +141,8 @@ public:
     // light it - its shaders are the recorder's - but it is exposed and
     // tonemapped like the rest of the frame; it casts shadows only through
     // setShadowDraw() and is not seen through frosted glass. The viewport and scissor are set to
-    // the whole target; anything else bound is the recorder's to set.
+    // the whole target; anything else bound is the recorder's to set. Called
+    // once per frame - Config::benchRepeat times when that repeats the passes.
     // Pipelines must be built against sceneDrawTarget().
     using SceneDrawRecorder = std::function<void(VkCommandBuffer)>;
     void setSceneDraw(SceneDrawRecorder draw) { sceneDraw_ = std::move(draw); }
@@ -172,9 +173,11 @@ public:
     // viewport and scissor are set to the face; the pipeline, descriptor sets
     // and vertex buffers are the recorder's to bind, and the renderer rebinds
     // its own afterwards. Pipelines must be built against shadowDrawTarget().
+    // Not called at all when Config::shadowLightCount is 0, and called
+    // Config::benchRepeat times over when that repeats the passes.
     struct ShadowDrawContext {
         uint32_t         view      = 0;  // the face this call is for; UINT32_MAX with multiview
-        uint32_t         viewCount = 0;  // six per shadow-casting light
+        uint32_t         viewCount = 0;  // six per shadow-casting light (six for none)
         const glm::mat4* faceViewProj = nullptr;  // viewCount of them
         const glm::vec4* lightPos     = nullptr;  // per light: xyz position, w far plane
     };
@@ -190,7 +193,7 @@ public:
         VkFormat     depthFormat          = VK_FORMAT_UNDEFINED;
         // One pass broadcasts to every view (viewMask covers viewCount views).
         bool         multiview            = false;
-        uint32_t     viewCount            = 0;
+        uint32_t     viewCount            = 0;  // at least one cube, even with no shadow lights
         uint32_t     size                 = 0;  // a face's width and height
     };
     ShadowDrawTarget shadowDrawTarget() const;

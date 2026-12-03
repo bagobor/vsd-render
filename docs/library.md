@@ -448,6 +448,10 @@ The library compiles cgltf's and stb_image's implementations. A program that
 compiles them itself sets `VSD_THIRD_PARTY_IMPLEMENTATIONS` off before adding
 the library, so the two copies do not collide at link time; the library then
 uses the program's (cgltf v1.15 or a compatible version, and stb_image 2.x).
+The program's stb_image configuration then decides which image formats load:
+the library's own build turns off PSD, HDR, PIC and PNM so that a glTF image
+in a format glTF does not allow is an error, but those defines cannot reach an
+implementation compiled elsewhere.
 
 ## Culling and validation
 
