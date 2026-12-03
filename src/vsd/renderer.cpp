@@ -1,5 +1,7 @@
 #include "renderer.hpp"
 
+#include "sfx/vk.h"
+
 #include <algorithm>
 #include <cmath>
 #include <array>
@@ -8,6 +10,8 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -63,9 +67,8 @@ constexpr CubeFace kCubeFaces[6] = {
     {{0.0f, 0.0f, -1.0f}, {0.0f, -1.0f, 0.0f}},
 };
 
-// Techniques are looked up by name; each entry point declares its membership
-// with [[technique(...)]] in the shader (see src/shader_catalog.hpp). Only
-// these names are hardcoded - the stage wiring follows from the annotations.
+// Techniques are looked up by name in the cooked package; each entry point
+// declares its passes with [Pass(...)] in vsd.slang, beside its render state.
 constexpr const char* kSceneTechnique           = "scene";
 constexpr const char* kDepthTechnique           = "depth";
 constexpr const char* kRefractTechnique         = "sceneRefract";
@@ -87,9 +90,6 @@ constexpr const char* kDofGatherTechnique          = "dofGather";
 constexpr const char* kDofFillTechnique            = "dofFill";
 constexpr const char* kTonemapDofMsTechnique       = "tonemapDofMs";
 constexpr const char* kTonemapDofSingleTechnique   = "tonemapDofSingle";
-
-constexpr VkShaderStageFlags kGraphicsStages =
-    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
 // All six cube faces in one pass.
 // One bit per view, so at most 32 views - five lights' worth of cube faces -
@@ -118,9 +118,9 @@ std::string shaderDirectory(const std::string& configured) {
     // that ships its own copy of the shaders wants that copy or an error, not a
     // silent fall back to whatever build tree happens to be on disk.
     if (!configured.empty()) {
-        if (fileExists(configured + "/vsd.spv")) return configured;
+        if (fileExists(configured + "/vsd.sfxpkg")) return configured;
         throw std::runtime_error("Config::shaderDir \"" + configured +
-                                 "\" holds no vsd.spv; copy the .spv files from the "
+                                 "\" holds no vsd.sfxpkg; copy the .sfxpkg files from the "
                                  "build tree's shaders/ directory there");
     }
     if (const char* fromEnv = std::getenv("VSD_SHADER_DIR")) candidates.emplace_back(fromEnv);
@@ -131,11 +131,60 @@ std::string shaderDirectory(const std::string& configured) {
     candidates.emplace_back("build/shaders");
 
     for (const std::string& dir : candidates) {
-        if (fileExists(dir + "/vsd.spv")) return dir;
+        if (fileExists(dir + "/vsd.sfxpkg")) return dir;
     }
     throw std::runtime_error(
-        "could not locate compiled shaders (vsd.spv). Build the 'vsd_shaders' target, "
-        "or point VSD_SHADER_DIR at the directory holding the .spv files.");
+        "could not locate cooked shaders (vsd.sfxpkg). Build the 'vsd_shaders' target, "
+        "or point VSD_SHADER_DIR at the directory holding the .sfxpkg files.");
+}
+
+// The vertex layout of scene.hpp under the names vsd.slang's vertex inputs
+// have, by location - so a pass picks the attributes it reads by name.
+std::vector<sfx::vk::VertexAttribute> shaderVertexAttributes() {
+    static constexpr std::array<const char*, 10> kNames{
+        "input.position",      "input.normal",        "input.instance.col0",
+        "input.instance.col1", "input.instance.col2", "input.instance.col3",
+        "input.color",         "input.surface",       "input.blur",
+        "input.uv"};
+    std::vector<sfx::vk::VertexAttribute> attributes;
+    for (const VkVertexInputAttributeDescription& a : allVertexAttributeDescriptions()) {
+        sfx::vk::VertexAttribute attribute;
+        attribute.name    = kNames.at(a.location);
+        attribute.binding = a.binding;
+        attribute.offset  = a.offset;
+        attribute.format  = a.format;
+        attributes.push_back(attribute);
+    }
+    return attributes;
+}
+
+VkWriteDescriptorSet descriptorWrite(VkDescriptorSet set, uint32_t binding,
+                                     VkDescriptorType type) {
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet          = set;
+    write.dstBinding      = binding;
+    write.descriptorCount = 1;
+    write.descriptorType  = type;
+    return write;
+}
+VkWriteDescriptorSet bufferWrite(VkDescriptorSet set, uint32_t binding,
+                                 const VkDescriptorBufferInfo* info) {
+    VkWriteDescriptorSet write =
+        descriptorWrite(set, binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    write.pBufferInfo = info;
+    return write;
+}
+VkWriteDescriptorSet imageWrite(VkDescriptorSet set, uint32_t binding,
+                                const VkDescriptorImageInfo* info) {
+    VkWriteDescriptorSet write = descriptorWrite(set, binding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+    write.pImageInfo = info;
+    return write;
+}
+VkWriteDescriptorSet samplerWrite(VkDescriptorSet set, uint32_t binding,
+                                  const VkDescriptorImageInfo* info) {
+    VkWriteDescriptorSet write = descriptorWrite(set, binding, VK_DESCRIPTOR_TYPE_SAMPLER);
+    write.pImageInfo = info;
+    return write;
 }
 
 // Bytes per texel of the swapchain formats this renderer can select. The
@@ -305,15 +354,18 @@ Renderer::Renderer(const Device& device, Swapchain* swapchain, const RenderTarge
     // Whether this many views fit one multiview pass at all.
     const bool viewsFitMultiview =
         shadowViewCount_ <= std::min(kMaxMultiviewViews, device_.maxMultiviewViewCount());
-    shaders_ = std::make_unique<ShaderCatalog>(
-        device_, shaderDirectory(config_.shaderDir) + (deviceHasMultiview ? "/vsd.spv" : "/vsd_single.spv"));
+    {
+        const std::string path = shaderDirectory(config_.shaderDir) +
+                                  (deviceHasMultiview ? "/vsd.sfxpkg" : "/vsd_single.sfxpkg");
+        std::string error;
+        std::optional<sfx::Package> package = sfx::Package::load(path, &error);
+        if (!package) throw std::runtime_error(path + ": " + error);
+        effect_ = std::make_unique<sfx::vk::Effect>(device_.handle(), std::move(*package));
+    }
 
-    // Stage-aware: a module missing the multiview vertex entry point still
-    // registers the technique name through the shared fragment stage.
     useMultiview_ = config_.multiview && deviceHasMultiview && viewsFitMultiview &&
-                    shaders_->hasTechnique(kShadowMultiviewTechnique, kGraphicsStages);
-    useDepthPrepass_ =
-        config_.depthPrepass && shaders_->hasTechnique(kDepthTechnique, VK_SHADER_STAGE_VERTEX_BIT);
+                    hasPass(kShadowMultiviewTechnique);
+    useDepthPrepass_ = config_.depthPrepass && hasPass(kDepthTechnique);
     timestampsEnabled_ = device_.timestampsSupported() && device_.timestampPeriodNs() > 0.0f;
     if (config_.multiview && !useMultiview_) {
         std::cerr << (deviceHasMultiview && !viewsFitMultiview
@@ -385,30 +437,10 @@ Renderer::~Renderer() {
     destroySceneResources();
     device_.destroyBuffer(screenshotBuffer_);
 
-    if (scenePipeline_) vkDestroyPipeline(dev, scenePipeline_, nullptr);
-    if (depthPipeline_) vkDestroyPipeline(dev, depthPipeline_, nullptr);
-    if (transparentPipeline_) vkDestroyPipeline(dev, transparentPipeline_, nullptr);
-    if (shadowTransmittancePipeline_) {
-        vkDestroyPipeline(dev, shadowTransmittancePipeline_, nullptr);
-    }
-    if (tonemapPipeline_) vkDestroyPipeline(dev, tonemapPipeline_, nullptr);
-    for (VkPipeline pipeline : {dofPrefilterPipeline_, dofTileRowsPipeline_,
-                                dofTileMaxPipeline_, dofGatherPipeline_, dofFillPipeline_,
-                                tonemapDofPipeline_}) {
-        if (pipeline) vkDestroyPipeline(dev, pipeline, nullptr);
-    }
-    if (refractPipeline_) vkDestroyPipeline(dev, refractPipeline_, nullptr);
-    if (shadowPipeline_) vkDestroyPipeline(dev, shadowPipeline_, nullptr);
+    // Pipelines, their layouts and the set layouts are effect_'s.
     if (backdropSampler_) vkDestroySampler(dev, backdropSampler_, nullptr);
     if (hdrSampler_) vkDestroySampler(dev, hdrSampler_, nullptr);
-    if (scenePipelineLayout_) vkDestroyPipelineLayout(dev, scenePipelineLayout_, nullptr);
-    if (shadowPipelineLayout_) vkDestroyPipelineLayout(dev, shadowPipelineLayout_, nullptr);
     if (descriptorPool_) vkDestroyDescriptorPool(dev, descriptorPool_, nullptr);
-    if (materialSetLayout_) vkDestroyDescriptorSetLayout(dev, materialSetLayout_, nullptr);
-    if (descriptorSetLayout_) vkDestroyDescriptorSetLayout(dev, descriptorSetLayout_, nullptr);
-    if (shadowDescriptorSetLayout_) {
-        vkDestroyDescriptorSetLayout(dev, shadowDescriptorSetLayout_, nullptr);
-    }
     if (shadowSampler_) vkDestroySampler(dev, shadowSampler_, nullptr);
     if (tonemapRenderPass_) vkDestroyRenderPass(dev, tonemapRenderPass_, nullptr);
     for (VkRenderPass pass : {dofColorPass_, dofTilePass_, dofMrtPass_, sceneDofRenderPass_,
@@ -418,6 +450,7 @@ Renderer::~Renderer() {
     if (refractRenderPass_) vkDestroyRenderPass(dev, refractRenderPass_, nullptr);
     if (sceneRenderPass_) vkDestroyRenderPass(dev, sceneRenderPass_, nullptr);
     if (shadowRenderPass_) vkDestroyRenderPass(dev, shadowRenderPass_, nullptr);
+    effect_.reset();
 }
 
 void Renderer::pickFormats() {
@@ -451,9 +484,7 @@ void Renderer::pickFormats() {
     // keep the single wide R32 channel and pay neither.
     useTransmittance_ = config_.transparentShadows && !scene_.transparentInstances.empty();
     if (useTransmittance_ &&
-        !shaders_->hasTechnique(useMultiview_ ? kShadowXmitMultiviewTechnique
-                                              : kShadowXmitTechnique,
-                                kGraphicsStages)) {
+        !hasPass(useMultiview_ ? kShadowXmitMultiviewTechnique : kShadowXmitTechnique)) {
         std::cerr << "note: shader module has no transparent-shadow technique, "
                      "transparent objects will not cast shadows\n";
         useTransmittance_ = false;
@@ -494,9 +525,7 @@ void Renderer::pickFormats() {
     useScatter_ =
         useTransmittance_ && config_.shadowSoftening && scene_.hasFrostedSurface();
     if (useScatter_ &&
-        !shaders_->hasTechnique(useMultiview_ ? kShadowXmitFrostMultiviewTechnique
-                                              : kShadowXmitFrostTechnique,
-                                kGraphicsStages)) {
+        !hasPass(useMultiview_ ? kShadowXmitFrostMultiviewTechnique : kShadowXmitFrostTechnique)) {
         std::cerr << "note: shader module has no frosted-caster technique, frosted "
                      "objects will cast sharp-edged shadows\n";
         useScatter_ = false;
@@ -529,7 +558,7 @@ void Renderer::pickFormats() {
     // variant nothing has selected yet, because this decision is made once and
     // selecting one later must not need the renderer rebuilt.
     useRefraction_ = config_.refraction && scene_.hasFrostedSurface();
-    if (useRefraction_ && !shaders_->hasTechnique(kRefractTechnique, kGraphicsStages)) {
+    if (useRefraction_ && !hasPass(kRefractTechnique)) {
         std::cerr << "note: shader module has no refraction technique, frosted objects "
                      "will be seen through sharply\n";
         useRefraction_ = false;
@@ -576,16 +605,14 @@ void Renderer::pickFormats() {
     const bool multisampled = msaaSamples_ != VK_SAMPLE_COUNT_1_BIT;
     const VkPhysicalDeviceLimits& limits = device_.properties().limits;
 
-    // Only the techniques depth of field adds: the base list has a
-    // vertex-only member (the depth prepass), which the stage check would
-    // wrongly reject.
     const auto dofTechniquesPresent = [&] {
-        const std::vector<std::string> all = sceneSetTechniques(true, multisampled);
-        const size_t base = sceneSetTechniques(false, multisampled).size();
-        return std::all_of(all.begin() + static_cast<std::ptrdiff_t>(base), all.end(),
-                           [&](const std::string& technique) {
-                               return shaders_->hasTechnique(technique, kGraphicsStages);
-                           });
+        const std::array<const char*, 6> techniques{
+            multisampled ? kDofPrefilterMsTechnique : kDofPrefilterSingleTechnique,
+            kDofTileRowsTechnique, kDofTileMaxTechnique, kDofGatherTechnique,
+            kDofFillTechnique,
+            multisampled ? kTonemapDofMsTechnique : kTonemapDofSingleTechnique};
+        return std::all_of(techniques.begin(), techniques.end(),
+                           [&](const char* technique) { return hasPass(technique); });
     };
     // The prefilter and the composite read the scene's depth buffer, at its
     // own sample count. That takes three separate yeses: the format as a
@@ -602,42 +629,6 @@ void Renderer::pickFormats() {
                                       VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
                (!multisampled || (limits.sampledImageDepthSampleCounts & msaaSamples_) != 0);
     };
-    // Depth of field takes the scene layout's fragment stage from 9 sampled
-    // images to 17, and Vulkan only guarantees 16 - so this is checked, not
-    // assumed. The counts are reflected from the same technique list the
-    // layout is built from.
-    const auto withinStageLimits = [&] {
-        // maxPerStageResources also counts a fragment stage's colour outputs,
-        // which reflection cannot see. The gather and fill passes write two;
-        // every other pipeline on this layout writes one.
-        constexpr uint32_t kMaxColourOutputs = 2;
-        const std::vector<std::string> techniques = sceneSetTechniques(true, multisampled);
-        uint32_t samplers = 0, images = 0, uniformBuffers = 0, resources = 0;
-        for (uint32_t set : {0u, 1u}) {
-            for (const VkDescriptorSetLayoutBinding& binding :
-                 shaders_->descriptorBindingsFor(techniques, set)) {
-                if (!(binding.stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT)) continue;
-                const uint32_t n = binding.descriptorCount;
-                switch (binding.descriptorType) {
-                    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-                        samplers += n;
-                        images += n;
-                        break;
-                    case VK_DESCRIPTOR_TYPE_SAMPLER:        samplers += n; break;
-                    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:  images += n; break;
-                    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: uniformBuffers += n; break;
-                    default: break;
-                }
-                // The spec's resource count leaves plain samplers out.
-                if (binding.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) resources += n;
-            }
-        }
-        return samplers <= limits.maxPerStageDescriptorSamplers &&
-               images <= limits.maxPerStageDescriptorSampledImages &&
-               uniformBuffers <= limits.maxPerStageDescriptorUniformBuffers &&
-               resources + kMaxColourOutputs <= limits.maxPerStageResources;
-    };
-
     if (!dofWanted) {
         dofUnavailableReason_ = config_.noDof ? "disabled by --no-dof" : "not requested";
     } else if (!dofTechniquesPresent()) {
@@ -651,8 +642,6 @@ void Renderer::pickFormats() {
     } else if (!depthSampleable()) {
         refuseDof("depth buffer cannot be sampled at " +
                   std::to_string(static_cast<uint32_t>(msaaSamples_)) + "x MSAA");
-    } else if (!withinStageLimits()) {
-        refuseDof("per-stage descriptor limits too low");
     } else {
         dofAvailable_ = true;
     }
@@ -1310,85 +1299,98 @@ void Renderer::createShadowResources() {
     }
 }
 
-// The techniques that share one pipeline layout, and therefore one descriptor
-// set layout. Naming them here rather than listing bindings is the whole point:
-// what each technique needs comes from the compiled module.
-//
-// Depth of field joins the same layout, because its composite runs in the
-// tonemap pass with the tonemap's set bound. That makes this layout's fragment
-// stage the busiest in the demo: 10 samplers (of 16 on the development
-// device), 17 sampled images (Vulkan guarantees only 16, hence the check in
-// pickFormats), 3 uniform buffers, and 20 resources plus two colour outputs
-// against maxPerStageResources.
-std::vector<std::string> Renderer::sceneSetTechniques(bool withDof, bool multisampled) {
-    std::vector<std::string> techniques{kSceneTechnique, kDepthTechnique, kRefractTechnique,
-                                        kTonemapTechnique};
-    if (withDof) {
-        techniques.insert(
-            techniques.end(),
-            {multisampled ? kDofPrefilterMsTechnique : kDofPrefilterSingleTechnique,
-             kDofTileRowsTechnique, kDofTileMaxTechnique, kDofGatherTechnique,
-             kDofFillTechnique,
-             multisampled ? kTonemapDofMsTechnique : kTonemapDofSingleTechnique});
+bool Renderer::hasPass(const char* technique) const {
+    const sfx::PassRec* pass = effect_->pass(technique);
+    return pass && effect_->package().findStage(*pass, sfx::Stage::Vertex, sfx::Target::SpirV);
+}
+
+const sfx::vk::PassLayout& Renderer::passLayout(const char* technique) {
+    const sfx::PassRec* pass = effect_->pass(technique);
+    const sfx::vk::PassLayout* layout = pass ? effect_->layout(*pass) : nullptr;
+    if (!layout) {
+        throw std::runtime_error(std::string("vsd.slang: ") +
+                                 (pass ? effect_->error() : "no technique " + std::string(technique)));
     }
-    return techniques;
+    return *layout;
 }
 
-const std::vector<std::string>& Renderer::shadowSetTechniques() {
-    static const std::vector<std::string> techniques{
-        kShadowTechnique, kShadowMultiviewTechnique,
-        kShadowXmitTechnique, kShadowXmitMultiviewTechnique,
-        kShadowXmitFrostTechnique, kShadowXmitFrostMultiviewTechnique};
-    return techniques;
+uint32_t Renderer::bindingOf(std::string_view name) const {
+    for (const sfx::BindingRec& binding : effect_->package().bindings()) {
+        if (effect_->package().str(binding.name) == name) return binding.binding;
+    }
+    throw std::runtime_error("vsd.slang has no global " + std::string(name));
 }
 
+std::vector<std::string> Renderer::shaderTechniques() const {
+    std::vector<std::string> names;
+    for (const sfx::TechniqueRec& technique : effect_->package().techniques()) {
+        names.emplace_back(effect_->package().str(technique.name));
+    }
+    return names;
+}
+
+// The three set layouts are the package's, one per ParameterBlock of
+// vsd.slang: frame (0), material (1) and shadowPass (2). Each is the same for
+// every pass, its bindings' stages the union over all of them - so depth of
+// field's images sit in the frame set whether or not it runs, which costs a
+// few unwritten descriptors and nothing else.
+//
+// That makes the fragment stage the busiest in the renderer: 10 samplers, 18
+// sampled images and 3 uniform buffers. Vulkan only guarantees 16 sampled
+// images per stage, so the limits are checked here rather than left to fail
+// in vkCreatePipelineLayout.
 void Renderer::createDescriptors() {
-    // Every layout is whatever its techniques actually reach: the scene set
-    // comes out as the uniform block plus the shadow cube, the shadow set as
-    // the six face matrices at binding 2, the material set as its uniform block
-    // plus five samplers. None of the lists is written down twice.
-    const std::vector<std::string> sceneTechniques =
-        sceneSetTechniques(dofAvailable_, msaaSamples_ != VK_SAMPLE_COUNT_1_BIT);
-    const std::vector<VkDescriptorSetLayoutBinding> sceneBindings =
-        shaders_->descriptorBindingsFor(sceneTechniques);
-    const std::vector<VkDescriptorSetLayoutBinding> shadowBindings =
-        shaders_->descriptorBindingsFor(shadowSetTechniques());
-    const std::vector<VkDescriptorSetLayoutBinding> materialBindings =
-        shaders_->descriptorBindingsFor(sceneTechniques, 1);
-
-    VkDescriptorSetLayoutCreateInfo layoutInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = static_cast<uint32_t>(sceneBindings.size());
-    layoutInfo.pBindings    = sceneBindings.data();
-    VK_CHECK(vkCreateDescriptorSetLayout(device_.handle(), &layoutInfo, nullptr,
-                                         &descriptorSetLayout_));
-
-    VkDescriptorSetLayoutCreateInfo shadowLayoutInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    shadowLayoutInfo.bindingCount = static_cast<uint32_t>(shadowBindings.size());
-    shadowLayoutInfo.pBindings    = shadowBindings.data();
-    VK_CHECK(vkCreateDescriptorSetLayout(device_.handle(), &shadowLayoutInfo, nullptr,
-                                         &shadowDescriptorSetLayout_));
-
-    VkDescriptorSetLayoutCreateInfo materialLayoutInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    materialLayoutInfo.bindingCount = static_cast<uint32_t>(materialBindings.size());
-    materialLayoutInfo.pBindings    = materialBindings.data();
-    VK_CHECK(vkCreateDescriptorSetLayout(device_.handle(), &materialLayoutInfo, nullptr,
-                                         &materialSetLayout_));
-
-    // Pool sizes follow from the layouts for the same reason: adding a binding
-    // to a shader should not also mean remembering to widen the pool. The two
-    // per-frame sets are duplicated per frame in flight. The material sets
-    // have a pool of their own (createMaterialResources), sized by the scene,
-    // because setScene() replaces them.
-    std::map<VkDescriptorType, uint32_t> counts;
-    for (const auto* set : {&sceneBindings, &shadowBindings}) {
-        for (const VkDescriptorSetLayoutBinding& binding : *set) {
-            counts[binding.descriptorType] += binding.descriptorCount * kFramesInFlight;
+    const sfx::Package& package = effect_->package();
+    {
+        // maxPerStageResources also counts a fragment stage's colour outputs,
+        // which the package does not; the gather and fill passes write two.
+        constexpr uint32_t kMaxColourOutputs = 2;
+        std::map<std::pair<uint32_t, uint32_t>, const sfx::BindingRec*> fragment;
+        for (const sfx::BindingRec& binding : package.bindings()) {
+            if (binding.stageMask & sfx::stageBit(sfx::Stage::Fragment)) {
+                fragment.emplace(std::make_pair(binding.set, binding.binding), &binding);
+            }
+        }
+        uint32_t samplers = 0, images = 0, uniformBuffers = 0, resources = 0;
+        for (const auto& [slot, binding] : fragment) {
+            const uint32_t n = binding->count;
+            switch (sfx::vk::descriptorType(binding->kind)) {
+                case VK_DESCRIPTOR_TYPE_SAMPLER:        samplers += n; break;
+                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:  images += n; break;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: uniformBuffers += n; break;
+                default: break;
+            }
+            // The spec's resource count leaves plain samplers out.
+            if (sfx::vk::descriptorType(binding->kind) != VK_DESCRIPTOR_TYPE_SAMPLER) {
+                resources += n;
+            }
+        }
+        const VkPhysicalDeviceLimits& limits = device_.properties().limits;
+        if (samplers > limits.maxPerStageDescriptorSamplers ||
+            images > limits.maxPerStageDescriptorSampledImages ||
+            uniformBuffers > limits.maxPerStageDescriptorUniformBuffers ||
+            resources + kMaxColourOutputs > limits.maxPerStageResources) {
+            throw std::runtime_error(
+                "the device's per-stage descriptor limits are too low for vsd.slang (fragment "
+                "stage: " + std::to_string(samplers) + " samplers, " + std::to_string(images) +
+                " sampled images, " + std::to_string(uniformBuffers) + " uniform buffers)");
         }
     }
 
+    descriptorSetLayout_       = effect_->setLayout(0);
+    materialSetLayout_         = effect_->setLayout(1);
+    shadowDescriptorSetLayout_ = effect_->setLayout(2);
+    if (!descriptorSetLayout_ || !materialSetLayout_ || !shadowDescriptorSetLayout_) {
+        throw std::runtime_error("vsd.slang: " + effect_->error());
+    }
+
+    // Pool sizes follow from the package for the same reason: adding a global
+    // to the shader should not also mean remembering to widen the pool. The
+    // frame and shadow sets are duplicated per frame in flight. The material
+    // sets have a pool of their own (createMaterialResources), sized by the
+    // scene, because setScene() replaces them.
+    const std::map<VkDescriptorType, uint32_t> counts =
+        descriptorCounts({0u, 2u}, kFramesInFlight);
     std::vector<VkDescriptorPoolSize> poolSizes;
     poolSizes.reserve(counts.size());
     for (const auto& [type, count] : counts) poolSizes.push_back({type, count});
@@ -1398,6 +1400,23 @@ void Renderer::createDescriptors() {
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes    = poolSizes.data();
     VK_CHECK(vkCreateDescriptorPool(device_.handle(), &poolInfo, nullptr, &descriptorPool_));
+}
+
+std::map<VkDescriptorType, uint32_t> Renderer::descriptorCounts(
+    std::initializer_list<uint32_t> sets, uint32_t copies) const {
+    // Every pass lists every global, so the package's binding table repeats
+    // each one per pass; count each (set, binding) once.
+    std::map<std::pair<uint32_t, uint32_t>, const sfx::BindingRec*> unique;
+    for (const sfx::BindingRec& binding : effect_->package().bindings()) {
+        if (std::find(sets.begin(), sets.end(), binding.set) != sets.end()) {
+            unique.emplace(std::make_pair(binding.set, binding.binding), &binding);
+        }
+    }
+    std::map<VkDescriptorType, uint32_t> counts;
+    for (const auto& [slot, binding] : unique) {
+        counts[sfx::vk::descriptorType(binding->kind)] += binding->count * copies;
+    }
+    return counts;
 }
 
 void Renderer::createMaterialResources() {
@@ -1569,11 +1588,8 @@ void Renderer::createMaterialResources() {
         // Never sized for zero: a pool size of zero descriptors is invalid.
         const uint32_t materialSetCount =
             std::max(static_cast<uint32_t>(scene_.textureSets.size()), 1u);
-        std::map<VkDescriptorType, uint32_t> counts;
-        for (const VkDescriptorSetLayoutBinding& binding : shaders_->descriptorBindingsFor(
-                 sceneSetTechniques(dofAvailable_, msaaSamples_ != VK_SAMPLE_COUNT_1_BIT), 1)) {
-            counts[binding.descriptorType] += binding.descriptorCount * materialSetCount;
-        }
+        const std::map<VkDescriptorType, uint32_t> counts =
+            descriptorCounts({1u}, materialSetCount);
         std::vector<VkDescriptorPoolSize> poolSizes;
         for (const auto& [type, count] : counts) poolSizes.push_back({type, count});
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1597,7 +1613,20 @@ void Renderer::createMaterialResources() {
         VkDescriptorBufferInfo bufferInfo{materialUniformBuffer_.handle, stride * set,
                                           sizeof(MaterialUniforms)};
 
+        // The block, then each slot's map and sampler, by their names in
+        // vsd.slang's MaterialResources - in MaterialTextures slot order.
+        static constexpr std::array<std::pair<const char*, const char*>,
+                                    MaterialTextures::SlotCount>
+            kSlotNames{{{"material.baseColorMap", "material.baseColorSampler"},
+                        {"material.metallicRoughnessMap", "material.metallicRoughnessSampler"},
+                        {"material.normalMap", "material.normalSampler"},
+                        {"material.occlusionMap", "material.occlusionSampler"},
+                        {"material.emissiveMap", "material.emissiveSampler"}}};
         std::array<VkDescriptorImageInfo, MaterialTextures::SlotCount> imageInfos{};
+        std::array<VkDescriptorImageInfo, MaterialTextures::SlotCount> samplerInfos{};
+        std::vector<VkWriteDescriptorSet> writes;
+        writes.push_back(bufferWrite(materialSets_[set], bindingOf("material.uniforms"),
+                                     &bufferInfo));
         for (uint32_t slot = 0; slot < MaterialTextures::SlotCount; ++slot) {
             const TextureSlot& source = textures.slots[slot];
             const Image& image =
@@ -1605,30 +1634,15 @@ void Renderer::createMaterialResources() {
                     ? textures_[textureIndex.at({source.image, isSrgbSlot(slot)})]
                     : (slot == MaterialTextures::Normal ? defaultNormalTexture_
                                                         : defaultWhiteTexture_);
-            imageInfos[slot].sampler     = textureSamplers_[source.sampler];
-            imageInfos[slot].imageView   = image.view;
-            imageInfos[slot].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        }
-
-        // Binding 0 is the block and binding slot+1 is that slot's map. The set
-        // of bindings is reflected from the shader, but which is which is a
-        // convention the two ends share - stated here, and in vsd.slang beside
-        // the declarations.
-        std::array<VkWriteDescriptorSet, MaterialTextures::SlotCount + 1> writes{};
-        writes[0]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[0].dstSet          = materialSets_[set];
-        writes[0].dstBinding      = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[0].pBufferInfo     = &bufferInfo;
-        for (uint32_t slot = 0; slot < MaterialTextures::SlotCount; ++slot) {
-            writes[slot + 1]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[slot + 1].dstSet          = materialSets_[set];
-            writes[slot + 1].dstBinding      = slot + 1;
-            writes[slot + 1].descriptorCount = 1;
-            writes[slot + 1].descriptorType =
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[slot + 1].pImageInfo = &imageInfos[slot];
+            imageInfos[slot]   = {VK_NULL_HANDLE, image.view,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            samplerInfos[slot] = {textureSamplers_[source.sampler], VK_NULL_HANDLE,
+                                  VK_IMAGE_LAYOUT_UNDEFINED};
+            writes.push_back(imageWrite(materialSets_[set], bindingOf(kSlotNames[slot].first),
+                                        &imageInfos[slot]));
+            writes.push_back(samplerWrite(materialSets_[set],
+                                          bindingOf(kSlotNames[slot].second),
+                                          &samplerInfos[slot]));
         }
         vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0,
                                nullptr);
@@ -1637,463 +1651,130 @@ void Renderer::createMaterialResources() {
 
 void Renderer::createPipelines() {
     // ------------------------------------------------------ pipeline layouts
-    // Set 0 per frame, set 1 per material. One layout for all four scene-side
-    // pipelines: the depth and tonemap passes touch nothing in set 1, but a
-    // shared layout is what makes set 0 stay bound across a pipeline switch.
-    const std::array<VkDescriptorSetLayout, 2> sceneSetLayouts{descriptorSetLayout_,
-                                                               materialSetLayout_};
-    VkPipelineLayoutCreateInfo sceneLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    sceneLayoutInfo.setLayoutCount = static_cast<uint32_t>(sceneSetLayouts.size());
-    sceneLayoutInfo.pSetLayouts    = sceneSetLayouts.data();
-    VK_CHECK(vkCreatePipelineLayout(device_.handle(), &sceneLayoutInfo, nullptr,
-                                    &scenePipelineLayout_));
+    // The package's: set 0 per frame, set 1 per material, set 2 the shadow
+    // pass's matrices, and one push range. Every pass has the same sets and
+    // the same range, so whatever is bound stays bound across a switch between
+    // any two of these pipelines.
+    const sfx::vk::PassLayout& sceneLayout  = passLayout(kSceneTechnique);
+    const sfx::vk::PassLayout& shadowLayout = passLayout(kShadowTechnique);
+    scenePipelineLayout_  = sceneLayout.pipelineLayout;
+    shadowPipelineLayout_ = shadowLayout.pipelineLayout;
+    // Which stages read the push block comes from the package; its size is
+    // the C++ struct's business, and the two must agree.
+    shadowPushStages_ = shadowLayout.pushStages;
+    if (shadowLayout.pushSize < sizeof(ShadowPushConstants)) {
+        throw std::runtime_error("vsd.slang: the shadow push block is smaller than "
+                                 "ShadowPushConstants");
+    }
 
-    // Which stages read the push block comes from the module; its size cannot,
-    // because that is the C++ struct's business.
-    VkPushConstantRange pushRange{};
-    shadowPushStages_    = shaders_->pushConstantStagesFor(shadowSetTechniques());
-    pushRange.stageFlags = shadowPushStages_;
-    pushRange.offset     = 0;
-    pushRange.size       = sizeof(ShadowPushConstants);
+    // Blend, depth, culling, winding and write masks are declared on the entry
+    // points in vsd.slang and cooked into the package. What is left here is
+    // where each pass draws - render pass, subpass, sample count, how many
+    // colour attachments - and the passes drawn two ways, as overrides.
+    const std::vector<sfx::vk::VertexAttribute> vertexAttributes = shaderVertexAttributes();
+    const auto vertexBindings = vertexBindingDescriptions();
+    const std::array<sfx::vk::VertexBinding, 2> bindings{{
+        {vertexBindings[0].stride, vertexBindings[0].inputRate},
+        {vertexBindings[1].stride, vertexBindings[1].inputRate},
+    }};
+    // The render pass carries the attachment formats; only their number
+    // matters to the pipeline.
+    const std::array<VkFormat, 2> colorSlots{VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
 
-    VkPipelineLayoutCreateInfo shadowLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    shadowLayoutInfo.setLayoutCount         = 1;
-    shadowLayoutInfo.pSetLayouts            = &shadowDescriptorSetLayout_;
-    shadowLayoutInfo.pushConstantRangeCount = 1;
-    shadowLayoutInfo.pPushConstantRanges    = &pushRange;
-    VK_CHECK(vkCreatePipelineLayout(device_.handle(), &shadowLayoutInfo, nullptr,
-                                    &shadowPipelineLayout_));
+    std::string effectError;
+    const auto build = [&](const char* technique, VkRenderPass pass, uint32_t subpass,
+                           uint32_t colorCount, VkSampleCountFlagBits samples,
+                           const sfx::StateOverride* override = nullptr) -> VkPipeline {
+        const sfx::PassRec* rec = effect_->pass(technique);
+        if (!rec) {
+            effectError = std::string("no technique ") + technique;
+            return VK_NULL_HANDLE;
+        }
+        sfx::vk::PipelineDesc desc;
+        desc.colorFormats     = std::span<const VkFormat>(colorSlots.data(), colorCount);
+        desc.renderPass       = pass;
+        desc.subpass          = subpass;
+        desc.samples          = samples;
+        desc.vertexBindings   = bindings;
+        desc.vertexAttributes = vertexAttributes;
+        desc.override         = override;
+        const VkPipeline pipeline = effect_->graphicsPipeline(*rec, desc);
+        if (!pipeline) effectError = effect_->error();
+        return pipeline;
+    };
+    const auto require = [&](VkPipeline pipeline) {
+        if (!pipeline) throw std::runtime_error("vsd.slang: " + effectError);
+        return pipeline;
+    };
 
-    // ------------------------------------------------------- shared pipeline state
-    // Each pipeline reads the locations its own vertex entry point declares.
-    const auto declaredAttributes = allVertexAttributeDescriptions();
-    const auto sceneAttributes =
-        shaders_->vertexAttributesFor(kSceneTechnique, declaredAttributes);
-    const auto positionOnlyAttributes = shaders_->vertexAttributesFor(
-        useMultiview_ ? kShadowMultiviewTechnique : kShadowTechnique, declaredAttributes);
-
-    VkPipelineInputAssemblyStateCreateInfo inputAssembly{
-        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-    VkPipelineViewportStateCreateInfo viewportState{
-        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    viewportState.viewportCount = 1;
-    viewportState.scissorCount  = 1;
-
-    const std::array<VkDynamicState, 2> dynamicStates{VK_DYNAMIC_STATE_VIEWPORT,
-                                                      VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dynamicState{
-        VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamicState.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
-    dynamicState.pDynamicStates    = dynamicStates.data();
-
-    VkPipelineDepthStencilStateCreateInfo depthStencil{
-        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    depthStencil.depthTestEnable  = VK_TRUE;
-    depthStencil.depthWriteEnable = VK_TRUE;
-    depthStencil.depthCompareOp   = VK_COMPARE_OP_LESS;
-    depthStencil.maxDepthBounds   = 1.0f;
-
+    // ------------------------------------------------------------ scene pipeline
     // With a prepass the depth buffer is already final, so the shading pass
     // tests equal-or-nearer and stops writing: each visible fragment is shaded
     // once, and occluded ones are rejected before the PCF loop runs.
-    VkPipelineDepthStencilStateCreateInfo sceneDepthStencil = depthStencil;
-    if (useDepthPrepass_) {
-        sceneDepthStencil.depthWriteEnable = VK_FALSE;
-        sceneDepthStencil.depthCompareOp   = VK_COMPARE_OP_LESS_OR_EQUAL;
-    }
-
-    // ------------------------------------------------------------ scene pipeline
-    VkPipelineVertexInputStateCreateInfo sceneVertexInput{
-        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    const auto sceneBindings = vertexBindingsFor(sceneAttributes);
-    sceneVertexInput.vertexBindingDescriptionCount =
-        static_cast<uint32_t>(sceneBindings.size());
-    sceneVertexInput.pVertexBindingDescriptions      = sceneBindings.data();
-    sceneVertexInput.vertexAttributeDescriptionCount =
-        static_cast<uint32_t>(sceneAttributes.size());
-    sceneVertexInput.pVertexAttributeDescriptions = sceneAttributes.data();
-
-    VkPipelineRasterizationStateCreateInfo sceneRaster{
-        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    sceneRaster.polygonMode = VK_POLYGON_MODE_FILL;
-    sceneRaster.cullMode    = VK_CULL_MODE_BACK_BIT;
-    // Cube faces are wound CCW when seen from outside. Camera::projection flips
-    // clip-space Y, and Vulkan's framebuffer Y already points down; the two
-    // cancel, so outward faces still count as counter-clockwise here.
-    sceneRaster.frontFace   = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    sceneRaster.lineWidth   = 1.0f;
-
-    VkPipelineMultisampleStateCreateInfo sceneMultisample{
-        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    sceneMultisample.rasterizationSamples = msaaSamples_;
-
-    VkPipelineColorBlendAttachmentState sceneBlendAttachment{};
-    sceneBlendAttachment.colorWriteMask =
-        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-
-    VkPipelineColorBlendStateCreateInfo sceneBlend{
-        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    sceneBlend.attachmentCount = 1;
-    sceneBlend.pAttachments    = &sceneBlendAttachment;
-
-    const std::vector<VkPipelineShaderStageCreateInfo> sceneStages =
-        shaders_->stagesFor(kSceneTechnique, kGraphicsStages);
-
-    VkGraphicsPipelineCreateInfo sceneInfo{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    sceneInfo.stageCount          = static_cast<uint32_t>(sceneStages.size());
-    sceneInfo.pStages             = sceneStages.data();
-    sceneInfo.pVertexInputState   = &sceneVertexInput;
-    sceneInfo.pInputAssemblyState = &inputAssembly;
-    sceneInfo.pViewportState      = &viewportState;
-    sceneInfo.pRasterizationState = &sceneRaster;
-    sceneInfo.pMultisampleState   = &sceneMultisample;
-    sceneInfo.pDepthStencilState  = &sceneDepthStencil;
-    sceneInfo.pColorBlendState    = &sceneBlend;
-    sceneInfo.pDynamicState       = &dynamicState;
-    sceneInfo.layout              = scenePipelineLayout_;
-    sceneInfo.renderPass          = sceneRenderPass_;
-    sceneInfo.subpass             = useDepthPrepass_ ? 1u : 0u;
-    VK_CHECK(vkCreateGraphicsPipelines(device_.handle(), VK_NULL_HANDLE, 1, &sceneInfo,
-                                       nullptr, &scenePipeline_));
+    sfx::StateOverride afterPrepass;
+    afterPrepass.depthWrite   = false;
+    afterPrepass.depthCompare = sfx::CompareOp::LessEqual;
+    scenePipeline_ = require(build(kSceneTechnique, sceneRenderPass_, useDepthPrepass_ ? 1u : 0u,
+                                   1, msaaSamples_, useDepthPrepass_ ? &afterPrepass : nullptr));
 
     // ----------------------------------------------------------- shadow pipeline
-    VkPipelineVertexInputStateCreateInfo shadowVertexInput{
-        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    const auto shadowBindings = vertexBindingsFor(positionOnlyAttributes);
-    shadowVertexInput.vertexBindingDescriptionCount =
-        static_cast<uint32_t>(shadowBindings.size());
-    shadowVertexInput.pVertexBindingDescriptions = shadowBindings.data();
-    shadowVertexInput.vertexAttributeDescriptionCount =
-        static_cast<uint32_t>(positionOnlyAttributes.size());
-    shadowVertexInput.pVertexAttributeDescriptions = positionOnlyAttributes.data();
-
-    VkPipelineRasterizationStateCreateInfo shadowRaster{
-        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    shadowRaster.polygonMode = VK_POLYGON_MODE_FILL;
-    // No culling: the cube faces are rendered with an unflipped projection, and
-    // the depth test alone picks the surface nearest the light.
-    shadowRaster.cullMode  = VK_CULL_MODE_NONE;
-    shadowRaster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    shadowRaster.lineWidth = 1.0f;
-
-    VkPipelineMultisampleStateCreateInfo shadowMultisample{
-        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    shadowMultisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    std::array<VkPipelineColorBlendAttachmentState, 2> shadowBlendAttachments{};
-    // Load-bearing: shadowFragmentMain returns a scalar, so widening this mask
-    // would leave the transmittance channels undefined rather than 1.0.
-    shadowBlendAttachments[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
-    // Opaque casters are not frosted and the shader writes nothing here, so the
-    // mask is empty and the scatter attachment keeps its cleared 0.
-    shadowBlendAttachments[1].colorWriteMask = 0;
-
-    VkPipelineColorBlendStateCreateInfo shadowBlend{
-        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    shadowBlend.attachmentCount = useScatter_ ? 2u : 1u;
-    shadowBlend.pAttachments    = shadowBlendAttachments.data();
-
-    // Switching the shadow pass to multiview is now a change of technique name.
-    const std::vector<VkPipelineShaderStageCreateInfo> shadowStages = shaders_->stagesFor(
-        useMultiview_ ? kShadowMultiviewTechnique : kShadowTechnique, kGraphicsStages);
-
-    VkGraphicsPipelineCreateInfo shadowInfo{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    shadowInfo.stageCount          = static_cast<uint32_t>(shadowStages.size());
-    shadowInfo.pStages             = shadowStages.data();
-    shadowInfo.pVertexInputState   = &shadowVertexInput;
-    shadowInfo.pInputAssemblyState = &inputAssembly;
-    shadowInfo.pViewportState      = &viewportState;
-    shadowInfo.pRasterizationState = &shadowRaster;
-    shadowInfo.pMultisampleState   = &shadowMultisample;
-    shadowInfo.pDepthStencilState  = &depthStencil;
-    shadowInfo.pColorBlendState    = &shadowBlend;
-    shadowInfo.pDynamicState       = &dynamicState;
-    shadowInfo.layout              = shadowPipelineLayout_;
-    shadowInfo.renderPass          = shadowRenderPass_;
-    shadowInfo.subpass             = 0;
-    VK_CHECK(vkCreateGraphicsPipelines(device_.handle(), VK_NULL_HANDLE, 1, &shadowInfo,
-                                       nullptr, &shadowPipeline_));
-
+    // With frosting the pass has a second attachment, the scatter channel; the
+    // opaque casters write nothing there, so it keeps its cleared 0.
+    const uint32_t shadowAttachments = useScatter_ ? 2u : 1u;
+    shadowPipeline_ = require(build(useMultiview_ ? kShadowMultiviewTechnique : kShadowTechnique,
+                                    shadowRenderPass_, 0, shadowAttachments,
+                                    VK_SAMPLE_COUNT_1_BIT));
 
     // -------------------------------------------------- transmittance pipeline
     if (useTransmittance_) {
-        // Every piece of state below is a fresh local. Copying shadowInfo and
-        // patching it would alias the opaque pipeline's raster/depth/blend
-        // structs through their pointers and change both pipelines at once.
-        // Frosted or not, both techniques share shadowXmitVertexMain - but ask
-        // for the one actually being built, so they may diverge later.
-        const std::string xmitTechnique =
+        const char* xmitTechnique =
             useScatter_ ? (useMultiview_ ? kShadowXmitFrostMultiviewTechnique
                                          : kShadowXmitFrostTechnique)
                         : (useMultiview_ ? kShadowXmitMultiviewTechnique
                                          : kShadowXmitTechnique);
-        const auto xmitAttributes =
-            shaders_->vertexAttributesFor(xmitTechnique, declaredAttributes);
-
-        VkPipelineVertexInputStateCreateInfo xmitVertexInput{
-            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        const auto xmitBindings = vertexBindingsFor(xmitAttributes);
-        xmitVertexInput.vertexBindingDescriptionCount =
-            static_cast<uint32_t>(xmitBindings.size());
-        xmitVertexInput.pVertexBindingDescriptions = xmitBindings.data();
-        xmitVertexInput.vertexAttributeDescriptionCount =
-            static_cast<uint32_t>(xmitAttributes.size());
-        xmitVertexInput.pVertexAttributeDescriptions = xmitAttributes.data();
-
-        VkPipelineRasterizationStateCreateInfo xmitRaster{
-            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-        xmitRaster.polygonMode = VK_POLYGON_MODE_FILL;
-        // One surface's worth of transmittance per closed object. CLOCKWISE,
-        // not counter-clockwise: the cube-face projection is deliberately not
-        // Y-flipped, so outward-wound faces reach the rasteriser the opposite
-        // way round from the scene pass.
-        xmitRaster.cullMode  = VK_CULL_MODE_BACK_BIT;
-        xmitRaster.frontFace = VK_FRONT_FACE_CLOCKWISE;
-        xmitRaster.lineWidth = 1.0f;
-
-        VkPipelineMultisampleStateCreateInfo xmitMultisample{
-            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        xmitMultisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-        VkPipelineDepthStencilStateCreateInfo xmitDepth{
-            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        // Test against the opaque distance already laid down, so the product
-        // covers only surfaces in front of it; never write, so casters do not
-        // hide one another.
-        xmitDepth.depthTestEnable  = VK_TRUE;
-        xmitDepth.depthWriteEnable = VK_FALSE;
-        xmitDepth.depthCompareOp   = VK_COMPARE_OP_LESS;
-        xmitDepth.maxDepthBounds   = 1.0f;
-
-        std::array<VkPipelineColorBlendAttachmentState, 2> xmitBlendAttachments{};
-        VkPipelineColorBlendAttachmentState& xmitBlendAttachment = xmitBlendAttachments[0];
-        // GBA ONLY. Letting R through would multiply the distance channel by the
-        // shader's 0.0 and turn every covered texel into an occluder at zero
-        // distance - a large hard black region, not a subtle artefact.
-        xmitBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_G_BIT |
-                                             VK_COLOR_COMPONENT_B_BIT |
-                                             VK_COLOR_COMPONENT_A_BIT;
-        xmitBlendAttachment.blendEnable         = VK_TRUE;
-        xmitBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
-        xmitBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
-        xmitBlendAttachment.colorBlendOp        = VK_BLEND_OP_ADD;  // dst = dst * src
-        // A is the blue channel now, not a spare: it needs the same
-        // multiplicative rule as RGB, and Vulkan blends it through the separate
-        // alpha factors. Leaving this at ONE (which merely preserved dst back
-        // when A was unused) would drop blue out of the tint entirely.
-        xmitBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-        xmitBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        xmitBlendAttachment.alphaBlendOp        = VK_BLEND_OP_ADD;  // dst = dst * src
-
-        // The scatter channel takes MAX, not a product: "how frosted is the
-        // blurriest caster in front of this texel". MAX ignores the blend
-        // factors entirely, and like the product it does not care about draw
-        // order - which is what lets casters keep drawing unsorted.
-        xmitBlendAttachments[1].colorWriteMask      = VK_COLOR_COMPONENT_R_BIT;
-        xmitBlendAttachments[1].blendEnable         = VK_TRUE;
-        xmitBlendAttachments[1].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        xmitBlendAttachments[1].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        xmitBlendAttachments[1].colorBlendOp        = VK_BLEND_OP_MAX;
-        xmitBlendAttachments[1].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        xmitBlendAttachments[1].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        xmitBlendAttachments[1].alphaBlendOp        = VK_BLEND_OP_MAX;
-
-        VkPipelineColorBlendStateCreateInfo xmitBlend{
-            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        xmitBlend.attachmentCount = useScatter_ ? 2u : 1u;
-        xmitBlend.pAttachments    = xmitBlendAttachments.data();
-
-        const std::vector<VkPipelineShaderStageCreateInfo> xmitStages =
-            shaders_->stagesFor(xmitTechnique, kGraphicsStages);
-
-        VkGraphicsPipelineCreateInfo xmitInfo{
-            VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-        xmitInfo.stageCount          = static_cast<uint32_t>(xmitStages.size());
-        xmitInfo.pStages             = xmitStages.data();
-        xmitInfo.pVertexInputState   = &xmitVertexInput;
-        xmitInfo.pInputAssemblyState = &inputAssembly;
-        xmitInfo.pViewportState      = &viewportState;
-        xmitInfo.pRasterizationState = &xmitRaster;
-        xmitInfo.pMultisampleState   = &xmitMultisample;
-        xmitInfo.pDepthStencilState  = &xmitDepth;
-        xmitInfo.pColorBlendState    = &xmitBlend;
-        xmitInfo.pDynamicState       = &dynamicState;
-        xmitInfo.layout              = shadowPipelineLayout_;
-        xmitInfo.renderPass          = shadowRenderPass_;
-        xmitInfo.subpass             = 0;
-        VK_CHECK(vkCreateGraphicsPipelines(device_.handle(), VK_NULL_HANDLE, 1, &xmitInfo,
-                                           nullptr, &shadowTransmittancePipeline_));
+        shadowTransmittancePipeline_ = require(build(xmitTechnique, shadowRenderPass_, 0,
+                                                     shadowAttachments, VK_SAMPLE_COUNT_1_BIT));
     }
 
     // ------------------------------------------------------ transparent pipeline
+    // The scene pass again, blended: test against opaque geometry but never
+    // write, because blended surfaces must not occlude each other - which is
+    // why they are sorted instead.
     if (!scene_.transparentInstances.empty()) {
-        VkPipelineDepthStencilStateCreateInfo blendDepth = depthStencil;
-        // Test against opaque geometry, but never write: blended surfaces must
-        // not occlude each other, which is why they are sorted instead.
-        blendDepth.depthWriteEnable = VK_FALSE;
-        blendDepth.depthCompareOp   = VK_COMPARE_OP_LESS_OR_EQUAL;
-
-        VkPipelineColorBlendAttachmentState blendAttachment = sceneBlendAttachment;
-        blendAttachment.blendEnable         = VK_TRUE;
-        blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        blendAttachment.colorBlendOp        = VK_BLEND_OP_ADD;
-        blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        blendAttachment.alphaBlendOp        = VK_BLEND_OP_ADD;
-
-        VkPipelineColorBlendStateCreateInfo blendState{
-            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        blendState.attachmentCount = 1;
-        blendState.pAttachments    = &blendAttachment;
-
-        VkGraphicsPipelineCreateInfo blendInfo = sceneInfo;
-        blendInfo.pDepthStencilState = &blendDepth;
-        blendInfo.pColorBlendState   = &blendState;
-        if (useRefraction_) {
-            // Transparent surfaces move to the second half of the split, whose
-            // subpass structure differs from the first (no prepass), so this
-            // pipeline has to be built against that pass rather than merely a
-            // compatible one.
-            blendInfo.renderPass = refractRenderPass_;
-            blendInfo.subpass    = 0;
-        }
-        VK_CHECK(vkCreateGraphicsPipelines(device_.handle(), VK_NULL_HANDLE, 1, &blendInfo,
-                                           nullptr, &transparentPipeline_));
+        sfx::StateOverride blended;
+        sfx::BlendTarget alpha;
+        alpha.enable    = 1;
+        alpha.srcColor  = sfx::BlendFactor::SrcAlpha;
+        alpha.dstColor  = sfx::BlendFactor::OneMinusSrcAlpha;
+        alpha.srcAlpha  = sfx::BlendFactor::One;
+        alpha.dstAlpha  = sfx::BlendFactor::OneMinusSrcAlpha;
+        blended.targets[0]   = alpha;
+        blended.depthWrite   = false;
+        blended.depthCompare = sfx::CompareOp::LessEqual;
+        // With refraction, transparent surfaces move to the second half of the
+        // split, whose subpass structure differs from the first (no prepass).
+        transparentPipeline_ = require(
+            useRefraction_
+                ? build(kSceneTechnique, refractRenderPass_, 0, 1, msaaSamples_, &blended)
+                : build(kSceneTechnique, sceneRenderPass_, useDepthPrepass_ ? 1u : 0u, 1,
+                        msaaSamples_, &blended));
     }
 
     // -------------------------------------------------------- refraction pipeline
     if (useRefraction_) {
-        VkPipelineDepthStencilStateCreateInfo refractDepth = depthStencil;
-        refractDepth.depthWriteEnable = VK_FALSE;
-        refractDepth.depthCompareOp   = VK_COMPARE_OP_LESS_OR_EQUAL;
-
-        // PREMULTIPLIED. The shader has already folded the surface and the
-        // blurred backdrop together, so the blend's only job is to bring in the
-        // sharp view through as dst - which is what keeps a full-resolution
-        // sharp copy of the scene from being needed at all.
-        VkPipelineColorBlendAttachmentState refractBlend = sceneBlendAttachment;
-        refractBlend.blendEnable         = VK_TRUE;
-        refractBlend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        refractBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        refractBlend.colorBlendOp        = VK_BLEND_OP_ADD;
-        refractBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        refractBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        refractBlend.alphaBlendOp        = VK_BLEND_OP_ADD;
-
-        VkPipelineColorBlendStateCreateInfo refractBlendState{
-            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        refractBlendState.attachmentCount = 1;
-        refractBlendState.pAttachments    = &refractBlend;
-
-        // One attribute more than the scene technique - the frosting - and
-        // reflection works that out from the entry point rather than from a
-        // list here.
-        const auto refractAttributes =
-            shaders_->vertexAttributesFor(kRefractTechnique, declaredAttributes);
-        VkPipelineVertexInputStateCreateInfo refractVertexInput{
-            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        const auto refractBindings = vertexBindingsFor(refractAttributes);
-        refractVertexInput.vertexBindingDescriptionCount =
-            static_cast<uint32_t>(refractBindings.size());
-        refractVertexInput.pVertexBindingDescriptions = refractBindings.data();
-        refractVertexInput.vertexAttributeDescriptionCount =
-            static_cast<uint32_t>(refractAttributes.size());
-        refractVertexInput.pVertexAttributeDescriptions = refractAttributes.data();
-
-        const std::vector<VkPipelineShaderStageCreateInfo> refractStages =
-            shaders_->stagesFor(kRefractTechnique, kGraphicsStages);
-
-        VkGraphicsPipelineCreateInfo refractInfo = sceneInfo;
-        refractInfo.stageCount         = static_cast<uint32_t>(refractStages.size());
-        refractInfo.pStages            = refractStages.data();
-        refractInfo.pVertexInputState  = &refractVertexInput;
-        refractInfo.pDepthStencilState = &refractDepth;
-        refractInfo.pColorBlendState   = &refractBlendState;
-        refractInfo.renderPass         = refractRenderPass_;
-        refractInfo.subpass            = 0;
-        VK_CHECK(vkCreateGraphicsPipelines(device_.handle(), VK_NULL_HANDLE, 1, &refractInfo,
-                                           nullptr, &refractPipeline_));
+        refractPipeline_ =
+            require(build(kRefractTechnique, refractRenderPass_, 0, 1, msaaSamples_));
     }
 
     // ------------------------------------------------------- fullscreen pipelines
-    // The tonemap and every depth-of-field pass draw the same fullscreen
-    // triangle with the same state; only the technique, the render pass and
-    // the number of colour outputs differ. A lambda rather than a member, so
-    // it shares the input assembly, viewport and dynamic state above instead
-    // of keeping a second copy that could drift. Returns the create result and
-    // lets the caller decide what a failure means.
-    const auto makeFullscreenPipeline = [&](const char* technique, VkRenderPass pass,
-                                            uint32_t attachmentCount,
-                                            VkPipeline& out) -> VkResult {
-        // Position only, from binding 0 - reflection says so, and
-        // vertexBindingsFor then declares only the binding that reaches.
-        const auto attributes = shaders_->vertexAttributesFor(technique, declaredAttributes);
-        VkPipelineVertexInputStateCreateInfo vertexInput{
-            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        const auto bindings = vertexBindingsFor(attributes);
-        vertexInput.vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size());
-        vertexInput.pVertexBindingDescriptions    = bindings.data();
-        vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(attributes.size());
-        vertexInput.pVertexAttributeDescriptions    = attributes.data();
-
-        VkPipelineRasterizationStateCreateInfo raster{
-            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-        raster.polygonMode = VK_POLYGON_MODE_FILL;
-        raster.cullMode    = VK_CULL_MODE_NONE;
-        raster.frontFace   = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-        raster.lineWidth   = 1.0f;
-
-        // Neither the swapchain image nor the half-resolution targets are
-        // multisampled; the resolve already happened at the end of the scene
-        // pass, and depth of field reads the samples it needs by hand.
-        VkPipelineMultisampleStateCreateInfo multisample{
-            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-        VkPipelineDepthStencilStateCreateInfo noDepth{
-            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        noDepth.maxDepthBounds = 1.0f;
-
-        VkPipelineColorBlendAttachmentState blendAttachment{};
-        blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-        const std::vector<VkPipelineColorBlendAttachmentState> blendAttachments(attachmentCount,
-                                                                               blendAttachment);
-        VkPipelineColorBlendStateCreateInfo blend{
-            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        blend.attachmentCount = attachmentCount;
-        blend.pAttachments    = blendAttachments.data();
-
-        const std::vector<VkPipelineShaderStageCreateInfo> stages =
-            shaders_->stagesFor(technique, kGraphicsStages);
-
-        VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-        info.stageCount          = static_cast<uint32_t>(stages.size());
-        info.pStages             = stages.data();
-        info.pVertexInputState   = &vertexInput;
-        info.pInputAssemblyState = &inputAssembly;
-        info.pViewportState      = &viewportState;
-        info.pRasterizationState = &raster;
-        info.pMultisampleState   = &multisample;
-        info.pDepthStencilState  = &noDepth;
-        info.pColorBlendState    = &blend;
-        info.pDynamicState       = &dynamicState;
-        info.layout              = scenePipelineLayout_;
-        info.renderPass          = pass;
-        info.subpass             = 0;
-        return vkCreateGraphicsPipelines(device_.handle(), VK_NULL_HANDLE, 1, &info, nullptr,
-                                         &out);
-    };
-
-    VK_CHECK(makeFullscreenPipeline(kTonemapTechnique, tonemapRenderPass_, 1, tonemapPipeline_));
+    // Neither the swapchain image nor the half-resolution targets are
+    // multisampled; the resolve already happened at the end of the scene pass,
+    // and depth of field reads the samples it needs by hand.
+    tonemapPipeline_ =
+        require(build(kTonemapTechnique, tonemapRenderPass_, 0, 1, VK_SAMPLE_COUNT_1_BIT));
 
     // Depth of field degrades rather than failing the run: a pipeline the
-    // driver will not build turns the feature off. The layout keeps its DoF
-    // bindings, which costs a few descriptors and changes nothing else.
+    // driver will not build turns the feature off.
     if (dofAvailable_) {
         const bool multisampled = msaaSamples_ != VK_SAMPLE_COUNT_1_BIT;
         struct DofPipeline {
@@ -2113,52 +1794,23 @@ void Renderer::createPipelines() {
              tonemapRenderPass_, 1, &tonemapDofPipeline_},
         }};
         for (const DofPipeline& pipeline : dofPipelines) {
-            const VkResult result = makeFullscreenPipeline(pipeline.technique, pipeline.pass,
-                                                           pipeline.outputs, *pipeline.out);
-            if (result == VK_SUCCESS) continue;
-            dofUnavailableReason_ = std::string("pipeline ") + pipeline.technique +
-                                    " failed (VkResult " + std::to_string(result) + ")";
+            *pipeline.out = build(pipeline.technique, pipeline.pass, 0, pipeline.outputs,
+                                  VK_SAMPLE_COUNT_1_BIT);
+            if (*pipeline.out) continue;
+            dofUnavailableReason_ = effectError;
             std::cerr << "note: depth of field unavailable: " << dofUnavailableReason_ << "\n";
-            for (const DofPipeline& built : dofPipelines) {
-                if (*built.out) vkDestroyPipeline(device_.handle(), *built.out, nullptr);
-                *built.out = VK_NULL_HANDLE;
-            }
+            // The effect owns the ones already built; they are only unused.
+            for (const DofPipeline& built : dofPipelines) *built.out = VK_NULL_HANDLE;
             dofAvailable_ = false;
             break;
         }
     }
 
     // ------------------------------------------------------------ depth prepass
+    // A pass with no fragment stage, sharing the scene's vertex entry point and
+    // culling, so the depths match.
     if (useDepthPrepass_) {
-        // A technique with no fragment stage: nothing is written but depth, so
-        // the pipeline needs no colour blend attachments at all.
-        VkPipelineColorBlendStateCreateInfo depthBlend{
-            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        depthBlend.attachmentCount = 0;
-
-        const std::vector<VkPipelineShaderStageCreateInfo> depthStages =
-            shaders_->stagesFor(kDepthTechnique, VK_SHADER_STAGE_VERTEX_BIT);
-
-        VkGraphicsPipelineCreateInfo depthInfo{
-            VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-        depthInfo.stageCount          = static_cast<uint32_t>(depthStages.size());
-        depthInfo.pStages             = depthStages.data();
-        // The depth technique shares the scene's vertex entry point, so it
-        // must feed it the same vertex input.
-        depthInfo.pVertexInputState   = &sceneVertexInput;
-        depthInfo.pInputAssemblyState = &inputAssembly;
-        depthInfo.pViewportState      = &viewportState;
-        // Same culling as the scene pass, or the depths would not match.
-        depthInfo.pRasterizationState = &sceneRaster;
-        depthInfo.pMultisampleState   = &sceneMultisample;
-        depthInfo.pDepthStencilState  = &depthStencil;  // test LESS, write on
-        depthInfo.pColorBlendState    = &depthBlend;
-        depthInfo.pDynamicState       = &dynamicState;
-        depthInfo.layout              = scenePipelineLayout_;
-        depthInfo.renderPass          = sceneRenderPass_;
-        depthInfo.subpass             = 0;
-        VK_CHECK(vkCreateGraphicsPipelines(device_.handle(), VK_NULL_HANDLE, 1, &depthInfo,
-                                           nullptr, &depthPipeline_));
+        depthPipeline_ = require(build(kDepthTechnique, sceneRenderPass_, 0, 0, msaaSamples_));
     }
 }
 
@@ -2329,49 +1981,35 @@ void Renderer::createFrameResources() {
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
 
         VkDescriptorBufferInfo bufferInfo{frame.uniforms.handle, 0, sizeof(SceneUniforms)};
-        VkDescriptorImageInfo imageInfo{shadowSampler_, frame.shadow.cubeView,
+        const VkDescriptorImageInfo shadowSamplerInfo{shadowSampler_, VK_NULL_HANDLE,
+                                                      VK_IMAGE_LAYOUT_UNDEFINED};
+        VkDescriptorImageInfo imageInfo{VK_NULL_HANDLE, frame.shadow.cubeView,
                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        // shadowFactor can sample the scatter cube, so the reflected layout
-        // always has binding 4 and it always needs a valid image - even in a
-        // scene with no frosted material, where ubo.frost.x is 0 and the sample
-        // never happens. Point it at the shadow cube rather than allocate a
-        // second one nothing will read.
+        // shadowFactor can sample the scatter cube, so it always needs a valid
+        // image - even in a scene with no frosted material, where ubo.frost.x
+        // is 0 and the sample never happens. Point it at the shadow cube rather
+        // than allocate a second one nothing will read.
         VkDescriptorImageInfo scatterInfo{
-            shadowSampler_,
+            VK_NULL_HANDLE,
             useScatter_ ? frame.shadow.scatterCubeView : frame.shadow.cubeView,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo shadowBufferInfo{frame.shadowUniforms.handle, 0,
                                                 sizeof(ShadowUniforms)};
 
-        // Binding 3, the backdrop, is written in createSwapchainDependents()
-        // instead: it is sized from the swapchain, so it does not exist yet and
-        // is replaced on every resize.
-        std::array<VkWriteDescriptorSet, 4> writes{};
-        writes[0]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[0].dstSet          = frame.descriptorSet;
-        writes[0].dstBinding      = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[0].pBufferInfo     = &bufferInfo;
-        writes[1]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[1].dstSet          = frame.descriptorSet;
-        writes[1].dstBinding      = 1;
-        writes[1].descriptorCount = 1;
-        writes[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[1].pImageInfo      = &imageInfo;
-        writes[2]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[2].dstSet          = frame.descriptorSet;
-        writes[2].dstBinding      = 4;
-        writes[2].descriptorCount = 1;
-        writes[2].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[2].pImageInfo      = &scatterInfo;
-        writes[3]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[3].dstSet          = frame.shadowDescriptorSet;
-        writes[3].dstBinding      = 2;
-        writes[3].descriptorCount = 1;
-        writes[3].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[3].pBufferInfo     = &shadowBufferInfo;
-
+        // The backdrop and the HDR scene are written in
+        // createSwapchainDependents() instead: they are sized from the
+        // swapchain, so they do not exist yet and are replaced on every resize.
+        const std::array<VkWriteDescriptorSet, 6> writes{
+            bufferWrite(frame.descriptorSet, bindingOf("frame.ubo"), &bufferInfo),
+            imageWrite(frame.descriptorSet, bindingOf("frame.shadowCube"), &imageInfo),
+            samplerWrite(frame.descriptorSet, bindingOf("frame.shadowCubeSampler"),
+                         &shadowSamplerInfo),
+            imageWrite(frame.descriptorSet, bindingOf("frame.shadowScatter"), &scatterInfo),
+            samplerWrite(frame.descriptorSet, bindingOf("frame.shadowScatterSampler"),
+                         &shadowSamplerInfo),
+            bufferWrite(frame.shadowDescriptorSet, bindingOf("shadowPass.ubo"),
+                        &shadowBufferInfo),
+        };
         vkUpdateDescriptorSets(device_.handle(), static_cast<uint32_t>(writes.size()),
                                writes.data(), 0, nullptr);
 
@@ -2389,19 +2027,11 @@ void Renderer::createFrameResources() {
             // clamped at the edges, and the DoF images have a single mip.
             const VkDescriptorImageInfo dofSamplerInfo{backdropSampler_, VK_NULL_HANDLE,
                                                        VK_IMAGE_LAYOUT_UNDEFINED};
-            std::array<VkWriteDescriptorSet, 2> dofWrites{};
-            dofWrites[0]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            dofWrites[0].dstSet          = frame.descriptorSet;
-            dofWrites[0].dstBinding      = 6;
-            dofWrites[0].descriptorCount = 1;
-            dofWrites[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            dofWrites[0].pBufferInfo     = &dofBufferInfo;
-            dofWrites[1]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            dofWrites[1].dstSet          = frame.descriptorSet;
-            dofWrites[1].dstBinding      = 16;
-            dofWrites[1].descriptorCount = 1;
-            dofWrites[1].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLER;
-            dofWrites[1].pImageInfo      = &dofSamplerInfo;
+            const std::array<VkWriteDescriptorSet, 2> dofWrites{
+                bufferWrite(frame.descriptorSet, bindingOf("frame.dofUbo"), &dofBufferInfo),
+                samplerWrite(frame.descriptorSet, bindingOf("frame.dofLinear"),
+                             &dofSamplerInfo),
+            };
             vkUpdateDescriptorSets(device_.handle(), static_cast<uint32_t>(dofWrites.size()),
                                    dofWrites.data(), 0, nullptr);
         }
@@ -2597,18 +2227,24 @@ void Renderer::createSwapchainDependents() {
     // resize, when the old ones are gone and the sets would otherwise still
     // reference them - recreateSwapchain waits for idle first, so no in-flight
     // frame is reading them.
-    VkDescriptorImageInfo backdropInfo{backdropSampler_, backdrop_.view,
+    VkDescriptorImageInfo backdropInfo{VK_NULL_HANDLE, backdrop_.view,
                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo hdrInfo{hdrSampler_, hdrResolve_.view,
+    const VkDescriptorImageInfo backdropSamplerInfo{backdropSampler_, VK_NULL_HANDLE,
+                                                    VK_IMAGE_LAYOUT_UNDEFINED};
+    VkDescriptorImageInfo hdrInfo{VK_NULL_HANDLE, hdrResolve_.view,
                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const bool hasBackdropBinding =
-        shaders_->hasTechnique(kRefractTechnique, kGraphicsStages);
-    const bool hasHdrBinding = shaders_->hasTechnique(kTonemapTechnique, kGraphicsStages);
+    const VkDescriptorImageInfo hdrSamplerInfo{hdrSampler_, VK_NULL_HANDLE,
+                                               VK_IMAGE_LAYOUT_UNDEFINED};
     // Depth of field reads the depth buffer and its own seven targets, all
     // created above - none of these views is null or stale here. The depth
     // buffer is read in the layout the twin scene pass leaves it in.
     const VkDescriptorImageInfo depthInfo{VK_NULL_HANDLE, depthTarget_.view,
                                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    // In DofTargets::all() order.
+    static constexpr std::array<const char*, 7> kDofImageNames{
+        "frame.dofPrefilter", "frame.dofTileRows",  "frame.dofTileMax",
+        "frame.dofNearGather", "frame.dofFarGather", "frame.dofNearLayer",
+        "frame.dofFarLayer"};
     std::array<VkDescriptorImageInfo, 7> dofInfos{};
     if (dofAvailable_) {
         const std::array<Image*, 7> dofImages = dof_.all();
@@ -2622,35 +2258,24 @@ void Renderer::createSwapchainDependents() {
     for (FrameResources& frame : frames_) {
         // createFrameResources() always runs first, so this is only a guard.
         if (!frame.descriptorSet) continue;
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet          = frame.descriptorSet;
-        write.descriptorCount = 1;
-        write.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        if (hasBackdropBinding) {
-            write.dstBinding = 3;
-            write.pImageInfo = &backdropInfo;
-            writes.push_back(write);
+        const VkDescriptorSet set = frame.descriptorSet;
+        if (backdrop_.view) {
+            writes.push_back(imageWrite(set, bindingOf("frame.backdrop"), &backdropInfo));
+            writes.push_back(
+                samplerWrite(set, bindingOf("frame.backdropSampler"), &backdropSamplerInfo));
         }
-        if (hasHdrBinding) {
-            write.dstBinding = 5;
-            write.pImageInfo = &hdrInfo;
-            writes.push_back(write);
-        }
+        writes.push_back(imageWrite(set, bindingOf("frame.hdrScene"), &hdrInfo));
+        writes.push_back(samplerWrite(set, bindingOf("frame.hdrSceneSampler"), &hdrSamplerInfo));
         if (dofAvailable_) {
-            // Bindings 7 and 8 are the multisampled and single-sample depth;
-            // the layout holds only the one matching msaaSamples_. Then 9-15
-            // in DofTargets::all() order.
-            VkWriteDescriptorSet image{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            image.dstSet          = frame.descriptorSet;
-            image.descriptorCount = 1;
-            image.descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            image.dstBinding      = msaaSamples_ != VK_SAMPLE_COUNT_1_BIT ? 7u : 8u;
-            image.pImageInfo      = &depthInfo;
-            writes.push_back(image);
+            // Only the depth binding matching msaaSamples_ is read; the
+            // passes that read the other are never built.
+            writes.push_back(imageWrite(set,
+                                        bindingOf(msaaSamples_ != VK_SAMPLE_COUNT_1_BIT
+                                                      ? "frame.sceneDepthMs"
+                                                      : "frame.sceneDepth"),
+                                        &depthInfo));
             for (uint32_t i = 0; i < dofInfos.size(); ++i) {
-                image.dstBinding = 9 + i;
-                image.pImageInfo = &dofInfos[i];
-                writes.push_back(image);
+                writes.push_back(imageWrite(set, bindingOf(kDofImageNames[i]), &dofInfos[i]));
             }
         }
     }
@@ -3050,7 +2675,7 @@ void Renderer::recordShadowPass(VkCommandBuffer cmd, FrameResources& frame,
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_, 0,
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_, 2,
                                 1, &frame.shadowDescriptorSet, 0, nullptr);
 
         push.viewIndex = viewIndex;
@@ -3082,7 +2707,7 @@ void Renderer::recordShadowPass(VkCommandBuffer cmd, FrameResources& frame,
                 vkCmdSetViewport(cmd, 0, 1, &viewport);
                 vkCmdSetScissor(cmd, 0, 1, &scissor);
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                        shadowPipelineLayout_, 0, 1, &frame.shadowDescriptorSet,
+                                        shadowPipelineLayout_, 2, 1, &frame.shadowDescriptorSet,
                                         0, nullptr);
                 vkCmdPushConstants(cmd, shadowPipelineLayout_, shadowPushStages_, 0,
                                    sizeof(push), &push);

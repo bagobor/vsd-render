@@ -33,8 +33,8 @@ and neither GLFW nor Dear ImGui is fetched (set `VSD_FETCH_IMGUI` on to get
 the pinned Dear ImGui for `vsd/imgui_properties.hpp`). Bring your own windowing; GLFW is what the example uses. The library
 needs the Vulkan SDK headers and loader, links `Vulkan::Vulkan` and `glm::glm`
 publicly, and builds as C++23 while asking only C++20 of the code that
-includes it. CMake 3.21 or newer. `slangc` is found or downloaded as the
-[README](../README.md#building) describes.
+includes it. CMake 3.24 or newer. slang-effects and the Slang SDK are fetched
+as the [README](../README.md#building) describes.
 
 A program with JSON scene files can set `VSD_ASSET_DIR` to its asset folder;
 `vsd::loadSceneFile` then also looks in `<VSD_ASSET_DIR>/scenes`, wherever the
@@ -45,8 +45,9 @@ on; everything is in namespace `vsd`.
 
 ### Shaders at run time
 
-The renderer loads `vsd.spv`, `vsd_single.spv` and their `.techniques`
-manifests at construction. It looks, in order, in `Config::shaderDir` (and only
+The renderer loads `vsd.sfxpkg` (or `vsd_single.sfxpkg` on a device without
+multiview), the shader packages sfxc cooks from `shaders/vsd.slang`, at
+construction. It looks, in order, in `Config::shaderDir` (and only
 there, if set), `$VSD_SHADER_DIR`, the build tree it was compiled in,
 `./shaders` and `./build/shaders`. `vsd_copy_shaders(target)` copies them to
 `$<TARGET_FILE_DIR:target>/shaders` after every build; for an installed program

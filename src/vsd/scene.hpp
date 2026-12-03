@@ -542,18 +542,11 @@ SceneData buildScene(std::string name, const std::vector<SceneObject>& objects);
 // Vertex input plumbing.
 std::array<VkVertexInputBindingDescription, 2> vertexBindingDescriptions();
 
-// Only the bindings that `attributes` actually reference. A pipeline that
-// declares a binding it never reads still needs a buffer bound there at draw
-// time, which is a rule easy to break and hard to notice - so the binding list
-// is derived from the attribute list rather than written out beside it.
-std::vector<VkVertexInputBindingDescription> vertexBindingsFor(
-    const std::vector<VkVertexInputAttributeDescription>& attributes);
-
 // Every attribute this vertex/instance layout defines, one entry per location:
 // which buffer binding it comes from, its format, and its byte offset. This is
 // the single statement of where the data lives - it is not a list of what any
 // one pass reads. Each pipeline takes the subset its own vertex entry point
-// declares, via ShaderCatalog::vertexAttributesFor, so a pass that needs no
+// declares (sfx::vk matches them by name), so a pass that needs no
 // normals simply does not name location 1 and a shader that starts reading a
 // new location needs no matching edit here beyond declaring it once.
 std::vector<VkVertexInputAttributeDescription> allVertexAttributeDescriptions();

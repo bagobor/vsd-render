@@ -129,8 +129,8 @@ struct Config {
     bool     syncValidation = true;
     bool     gpuValidation  = false;
 
-    // Library use. Where the compiled shaders (vsd.spv, vsd_single.spv and
-    // their .techniques manifests) live; empty searches $VSD_SHADER_DIR, then
+    // Library use. Where the cooked shader packages (vsd.sfxpkg and
+    // vsd_single.sfxpkg) live; empty searches $VSD_SHADER_DIR, then
     // the build tree they were compiled into, then ./shaders.
     std::string shaderDir;
     // Keep a per-frame copy of every instance buffer so objects can be moved
