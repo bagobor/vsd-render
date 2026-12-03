@@ -31,12 +31,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # lavapipe (Mesa's CPU Vulkan driver) and the validation layer give the
+      # offscreen GPU tests a device, so Linux renders and reads back real frames
+      # instead of reporting them skipped.
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build libvulkan-dev libglfw3-dev libglm-dev
+            cmake ninja-build libvulkan-dev libglfw3-dev libglm-dev \
+            mesa-vulkan-drivers vulkan-validationlayers
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
