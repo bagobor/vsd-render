@@ -138,6 +138,9 @@ struct Config {
     // device-local upload; the demo's panel and animated scenes turn the same
     // copies on for their own reasons.
     bool        dynamicObjects = false;
+    // Draw a small box at each live light. A program that shows its own light
+    // gizmo, or none, turns it off.
+    bool        lightMarkers   = true;
 
     // Headless-ish smoke testing
     int         frameLimit = 0;    // 0 = run until the window closes

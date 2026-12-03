@@ -329,6 +329,7 @@ Renderer::Renderer(const Device& device, Swapchain* swapchain, const RenderTarge
     createPipelines();
     createSceneBuffers();
     createFrameResources();
+    createFrameSceneBuffers();
     createSwapchainDependents();
 }
 
@@ -381,19 +382,8 @@ Renderer::~Renderer() {
         device_.destroyImage(frame.shadow.depth);
     }
 
-    for (VkSampler sampler : textureSamplers_) vkDestroySampler(dev, sampler, nullptr);
-    textureSamplers_.clear();
-    for (Image& texture : textures_) device_.destroyImage(texture);
-    textures_.clear();
-    device_.destroyImage(defaultWhiteTexture_);
-    device_.destroyImage(defaultNormalTexture_);
-    device_.destroyBuffer(materialUniformBuffer_);
-
+    destroySceneResources();
     device_.destroyBuffer(screenshotBuffer_);
-    device_.destroyBuffer(vertexBuffer_);
-    device_.destroyBuffer(indexBuffer_);
-    device_.destroyBuffer(opaqueInstanceBuffer_);
-    device_.destroyBuffer(transparentShadowInstanceBuffer_);
 
     if (scenePipeline_) vkDestroyPipeline(dev, scenePipeline_, nullptr);
     if (depthPipeline_) vkDestroyPipeline(dev, depthPipeline_, nullptr);
@@ -1389,18 +1379,14 @@ void Renderer::createDescriptors() {
 
     // Pool sizes follow from the layouts for the same reason: adding a binding
     // to a shader should not also mean remembering to widen the pool. The two
-    // per-frame sets are duplicated per frame in flight; the material sets are
-    // static and there is exactly one per texture set the scene ended up with.
-    const auto materialSetCount = static_cast<uint32_t>(scene_.textureSets.size());
-
+    // per-frame sets are duplicated per frame in flight. The material sets
+    // have a pool of their own (createMaterialResources), sized by the scene,
+    // because setScene() replaces them.
     std::map<VkDescriptorType, uint32_t> counts;
     for (const auto* set : {&sceneBindings, &shadowBindings}) {
         for (const VkDescriptorSetLayoutBinding& binding : *set) {
             counts[binding.descriptorType] += binding.descriptorCount * kFramesInFlight;
         }
-    }
-    for (const VkDescriptorSetLayoutBinding& binding : materialBindings) {
-        counts[binding.descriptorType] += binding.descriptorCount * materialSetCount;
     }
 
     std::vector<VkDescriptorPoolSize> poolSizes;
@@ -1408,7 +1394,7 @@ void Renderer::createDescriptors() {
     for (const auto& [type, count] : counts) poolSizes.push_back({type, count});
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets       = kFramesInFlight * 2 + materialSetCount;
+    poolInfo.maxSets       = kFramesInFlight * 2;
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes    = poolSizes.data();
     VK_CHECK(vkCreateDescriptorPool(device_.handle(), &poolInfo, nullptr, &descriptorPool_));
@@ -1578,10 +1564,28 @@ void Renderer::createMaterialResources() {
         blocks.data(), blocks.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 
     // ------------------------------------------------------ the descriptor sets
+    {
+        // Exactly one set per texture set; the bindings say what each holds.
+        // Never sized for zero: a pool size of zero descriptors is invalid.
+        const uint32_t materialSetCount =
+            std::max(static_cast<uint32_t>(scene_.textureSets.size()), 1u);
+        std::map<VkDescriptorType, uint32_t> counts;
+        for (const VkDescriptorSetLayoutBinding& binding : shaders_->descriptorBindingsFor(
+                 sceneSetTechniques(dofAvailable_, msaaSamples_ != VK_SAMPLE_COUNT_1_BIT), 1)) {
+            counts[binding.descriptorType] += binding.descriptorCount * materialSetCount;
+        }
+        std::vector<VkDescriptorPoolSize> poolSizes;
+        for (const auto& [type, count] : counts) poolSizes.push_back({type, count});
+        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        poolInfo.maxSets       = materialSetCount;
+        poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
+        poolInfo.pPoolSizes    = poolSizes.data();
+        VK_CHECK(vkCreateDescriptorPool(dev, &poolInfo, nullptr, &materialPool_));
+    }
     const std::vector<VkDescriptorSetLayout> layouts(scene_.textureSets.size(),
                                                      materialSetLayout_);
     VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    alloc.descriptorPool     = descriptorPool_;
+    alloc.descriptorPool     = materialPool_;
     alloc.descriptorSetCount = static_cast<uint32_t>(layouts.size());
     alloc.pSetLayouts        = layouts.data();
     materialSets_.resize(layouts.size());
@@ -2166,7 +2170,8 @@ uint32_t Renderer::triangleCount() const {
     for (const TransparentInstance& instance : scene_.transparentInstances) {
         total += scene_.triangleCountFor(instance.mesh);
     }
-    return total + scene_.triangleCountFor(meshIdFor(Primitive::Box));  // light marker
+    if (config_.lightMarkers) total += scene_.triangleCountFor(meshIdFor(Primitive::Box));
+    return total;
 }
 
 void Renderer::requireLiveInstances(const char* call) const {
@@ -2314,34 +2319,11 @@ void Renderer::createFrameResources() {
         // for the same reason animation does. A screenshot or --stats run has
         // config_.ui forced false before the Renderer exists, so it keeps the
         // single device-local upload and stays reproducible.
-        if (scene_.hasAnimation() || config_.ui || config_.dynamicObjects) {
-            const VkMemoryPropertyFlags hostVisible =
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            if (!scene_.opaqueInstances.empty()) {
-                frame.animatedOpaqueInstances = device_.createBuffer(
-                    sizeof(InstanceData) * scene_.opaqueInstances.size(),
-                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostVisible, true);
-            }
-            if (!scene_.transparentShadowInstances.empty()) {
-                frame.animatedShadowInstances = device_.createBuffer(
-                    sizeof(InstanceData) * scene_.transparentShadowInstances.size(),
-                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostVisible, true);
-            }
-        }
+        // (createFrameSceneBuffers)
 
         frame.lightMarker = device_.createBuffer(
             sizeof(InstanceData) * kMaxLights, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
-        // Transparent instances are re-sorted against the camera every frame,
-        // so they live in host-visible memory rather than being uploaded once.
-        if (!scene_.transparentInstances.empty()) {
-            frame.transparentInstances = device_.createBuffer(
-                sizeof(InstanceData) * scene_.transparentInstances.size(),
-                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                true);
-        }
-
         frame.shadowUniforms = device_.createBuffer(
             sizeof(ShadowUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
@@ -2424,6 +2406,81 @@ void Renderer::createFrameResources() {
                                    dofWrites.data(), 0, nullptr);
         }
     }
+}
+
+void Renderer::createFrameSceneBuffers() {
+    const VkMemoryPropertyFlags hostVisible =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (FrameResources& frame : frames_) {
+        // Animated instances change every frame, so an animated scene needs a
+        // copy per frame in flight: the static device-local buffers are shared,
+        // and rewriting one while an earlier frame still reads it would race.
+        // A still scene allocates neither and keeps its single upload - unless
+        // the panel is up, because a material edit rewrites the same two arrays
+        // for the same reason animation does. A screenshot or --stats run has
+        // config_.ui forced false before the Renderer exists, so it keeps the
+        // single device-local upload and stays reproducible.
+        if (scene_.hasAnimation() || config_.ui || config_.dynamicObjects) {
+            if (!scene_.opaqueInstances.empty()) {
+                frame.animatedOpaqueInstances = device_.createBuffer(
+                    sizeof(InstanceData) * scene_.opaqueInstances.size(),
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostVisible, true);
+            }
+            if (!scene_.transparentShadowInstances.empty()) {
+                frame.animatedShadowInstances = device_.createBuffer(
+                    sizeof(InstanceData) * scene_.transparentShadowInstances.size(),
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostVisible, true);
+            }
+        }
+        // Transparent instances are re-sorted against the camera every frame,
+        // so they live in host-visible memory rather than being uploaded once.
+        if (!scene_.transparentInstances.empty()) {
+            frame.transparentInstances = device_.createBuffer(
+                sizeof(InstanceData) * scene_.transparentInstances.size(),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostVisible, true);
+        }
+        frame.instancesDirty = true;
+    }
+}
+
+void Renderer::destroySceneResources() {
+    const VkDevice dev = device_.handle();
+    for (FrameResources& frame : frames_) {
+        device_.destroyBuffer(frame.transparentInstances);
+        device_.destroyBuffer(frame.animatedOpaqueInstances);
+        device_.destroyBuffer(frame.animatedShadowInstances);
+    }
+    for (VkSampler sampler : textureSamplers_) vkDestroySampler(dev, sampler, nullptr);
+    textureSamplers_.clear();
+    for (Image& texture : textures_) device_.destroyImage(texture);
+    textures_.clear();
+    device_.destroyImage(defaultWhiteTexture_);
+    device_.destroyImage(defaultNormalTexture_);
+    device_.destroyBuffer(materialUniformBuffer_);
+    if (materialPool_) vkDestroyDescriptorPool(dev, materialPool_, nullptr);
+    materialPool_ = VK_NULL_HANDLE;
+    materialSets_.clear();
+    textureStats_ = {};
+
+    device_.destroyBuffer(vertexBuffer_);
+    device_.destroyBuffer(indexBuffer_);
+    device_.destroyBuffer(opaqueInstanceBuffer_);
+    device_.destroyBuffer(transparentShadowInstanceBuffer_);
+}
+
+void Renderer::setScene(SceneData scene) {
+    if (scene.transparentInstances.empty() != scene_.transparentInstances.empty() ||
+        scene.hasFrostedSurface() != scene_.hasFrostedSurface()) {
+        throw std::invalid_argument(
+            "Renderer::setScene: the new scene differs in whether it has transparent or "
+            "frosted surfaces; that needs a new Renderer");
+    }
+    device_.waitIdle();
+    destroySceneResources();
+    scene_ = std::move(scene);
+    createMaterialResources();
+    createSceneBuffers();
+    createFrameSceneBuffers();
 }
 
 void Renderer::createSwapchainDependents() {
@@ -2712,9 +2769,6 @@ void Renderer::recreateSwapchain() {
 }
 
 namespace {
-// Linear-space sky/fog colour; also used as the clear colour so the fogged
-// horizon and the empty background meet seamlessly.
-constexpr glm::vec3 kSkyColor{0.055f, 0.065f, 0.085f};
 constexpr float     kFogDensity       = 0.0016f;
 // Frosting reaches full softness at a quarter blur; past that only the radius
 // grows. Ramping rather than switching keeps blur = 0.01 from jumping.
@@ -2738,7 +2792,7 @@ void Renderer::updateUniforms(FrameResources& frame, const FrameContext& frameCo
     uniforms.lights = glm::vec4(static_cast<float>(config_.lightCount),
                                 static_cast<float>(config_.shadowLightCount), 0.0f, 0.0f);
     uniforms.ambient    = glm::vec4(frameContext.ambientColor, frameContext.ambientIntensity);
-    uniforms.fog        = glm::vec4(kSkyColor, kFogDensity);
+    uniforms.fog        = glm::vec4(frameContext.skyColor, kFogDensity);
     uniforms.params     = glm::vec4(
         config_.constBias, config_.normalBias,
         // One shadow texel spans 2*distance/size world units on a 90-degree face.
@@ -3010,8 +3064,32 @@ void Renderer::recordShadowPass(VkCommandBuffer cmd, FrameResources& frame,
             // The light marker is excluded - it surrounds the light itself.
             const size_t list = useMultiview_ ? 0 : viewIndex;
             recordOpaque(cmd, false, shadowOpaqueDraws_[list]);
-            // Then transparent casters, which need the opaque distance and depth
-            // to already be there.
+            // The caller's casters are opaque too, so they go before the
+            // transparent ones: glass behind them must fail the depth test, or
+            // its transmittance lands in their texels and tints their lit side.
+            if (shadowDraw_) {
+                const auto* uniforms =
+                    static_cast<const ShadowUniforms*>(frame.shadowUniforms.mapped);
+                ShadowDrawContext context;
+                context.view         = useMultiview_ ? UINT32_MAX : viewIndex;
+                context.viewCount    = shadowViewCount_;
+                context.faceViewProj = uniforms->faceViewProj;
+                context.lightPos     = uniforms->lightPos;
+                shadowDraw_(cmd, context);
+                // The recorder bound its own state; put back what the
+                // transmittance draws rely on (they bind their pipeline and
+                // vertex buffers themselves).
+                vkCmdSetViewport(cmd, 0, 1, &viewport);
+                vkCmdSetScissor(cmd, 0, 1, &scissor);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        shadowPipelineLayout_, 0, 1, &frame.shadowDescriptorSet,
+                                        0, nullptr);
+                vkCmdPushConstants(cmd, shadowPipelineLayout_, shadowPushStages_, 0,
+                                   sizeof(push), &push);
+                vkCmdBindIndexBuffer(cmd, indexBuffer_.handle, 0, VK_INDEX_TYPE_UINT32);
+            }
+            // Then transparent casters, which need every opaque distance and
+            // depth to already be there.
             recordShadowTransmittance(cmd, shadowTransmittanceDraws_[list]);
         }
 
@@ -3292,11 +3370,12 @@ void Renderer::updateBackdrop(VkCommandBuffer cmd) {
 }
 
 void Renderer::recordScenePass(VkCommandBuffer cmd, FrameResources& frame,
-                               const FrameContext& /*frameContext*/) {
+                               const FrameContext& frameContext) {
     const VkExtent2D extent = this->extent();
 
     std::vector<VkClearValue> clears(msaaSamples_ != VK_SAMPLE_COUNT_1_BIT ? 3 : 2);
-    clears[0].color        = {{kSkyColor.r, kSkyColor.g, kSkyColor.b, 1.0f}};
+    const glm::vec3& sky   = frameContext.skyColor;
+    clears[0].color        = {{sky.r, sky.g, sky.b, 1.0f}};
     clears[1].depthStencil = {1.0f, 0};
     if (clears.size() == 3) clears[2].color = clears[0].color;
 
@@ -3326,7 +3405,7 @@ void Renderer::recordScenePass(VkCommandBuffer cmd, FrameResources& frame,
         // surfaces are excluded - they must not occlude what is behind them.
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depthPipeline_);
         recordOpaque(cmd, true, cameraOpaqueDraws_);
-        recordLightMarker(cmd, frame);
+        if (config_.lightMarkers) recordLightMarker(cmd, frame);
         vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     }
 
@@ -3334,13 +3413,14 @@ void Renderer::recordScenePass(VkCommandBuffer cmd, FrameResources& frame,
     // blending happens.
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeline_);
     recordOpaque(cmd, true, cameraOpaqueDraws_);
-    recordLightMarker(cmd, frame);
+    if (config_.lightMarkers) recordLightMarker(cmd, frame);
 
     // Then transparent surfaces, blended back to front with depth writes off -
     // unless refraction split them into a second pass, which cannot start until
     // this one's colour has been copied into the backdrop.
     if (!useRefraction_) {
         recordTransparent(cmd, frame);
+        recordSceneDraw(cmd, viewport, scissor);
         vkCmdEndRenderPass(cmd);
         return;
     }
@@ -3363,8 +3443,46 @@ void Renderer::recordScenePass(VkCommandBuffer cmd, FrameResources& frame,
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipelineLayout_, 0, 1,
                             &frame.descriptorSet, 0, nullptr);
     recordTransparent(cmd, frame);
+    recordSceneDraw(cmd, viewport, scissor);
 
     vkCmdEndRenderPass(cmd);
+}
+
+void Renderer::recordSceneDraw(VkCommandBuffer cmd, const VkViewport& viewport,
+                               const VkRect2D& scissor) {
+    if (!sceneDraw_) return;
+    // The transparent draws may have changed neither, but the recorder is
+    // promised the whole target whatever ran before it.
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    sceneDraw_(cmd);
+}
+
+Renderer::SceneDrawTarget Renderer::sceneDrawTarget() const {
+    SceneDrawTarget target;
+    // The hook runs in whichever pass ends the scene: the refraction half when
+    // the scene was split, else the scene pass's shading subpass. The DoF
+    // twins differ from these only in store ops and layouts, so they are
+    // compatible and need no entry of their own.
+    target.renderPass  = useRefraction_ ? refractRenderPass_ : sceneRenderPass_;
+    target.subpass     = !useRefraction_ && useDepthPrepass_ ? 1u : 0u;
+    target.samples     = msaaSamples_;
+    target.colorFormat = hdrFormat_;
+    target.depthFormat = depthFormat_;
+    return target;
+}
+
+Renderer::ShadowDrawTarget Renderer::shadowDrawTarget() const {
+    ShadowDrawTarget target;
+    target.renderPass           = shadowRenderPass_;
+    target.subpass              = 0;
+    target.colorAttachmentCount = useScatter_ ? 2u : 1u;
+    target.colorFormat          = shadowColorFormat_;
+    target.depthFormat          = depthFormat_;
+    target.multiview            = useMultiview_;
+    target.viewCount            = shadowViewCount_;
+    target.size                 = config_.shadowSize;
+    return target;
 }
 
 void Renderer::recordTonemap(VkCommandBuffer cmd, FrameResources& frame,

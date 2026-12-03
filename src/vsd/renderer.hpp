@@ -132,6 +132,71 @@ public:
     // setTargetExtent() keep the format, so the pass (and any overlay pipeline
     // compiled for it) stays valid.
     VkRenderPass overlayRenderPass() const { return tonemapRenderPass_; }
+
+    // Records extra draws into the scene itself: into the linear HDR colour
+    // target, depth-tested against the scene's depth buffer, before
+    // tonemapping. It runs last in the scene, after the transparent surfaces,
+    // so blended geometry drawn here (particles, effects, debug lines)
+    // composites over everything the renderer drew. The renderer does not
+    // light it - its shaders are the recorder's - but it is exposed and
+    // tonemapped like the rest of the frame; it casts shadows only through
+    // setShadowDraw() and is not seen through frosted glass. The viewport and scissor are set to
+    // the whole target; anything else bound is the recorder's to set. Called
+    // once per frame - Config::benchRepeat times when that repeats the passes.
+    // Pipelines must be built against sceneDrawTarget().
+    using SceneDrawRecorder = std::function<void(VkCommandBuffer)>;
+    void setSceneDraw(SceneDrawRecorder draw) { sceneDraw_ = std::move(draw); }
+    // Where setSceneDraw()'s draws are recorded. Fixed for the renderer's
+    // lifetime; two renderers made with the same Config, device and kinds of
+    // material (whether any is transparent or frosted) return compatible
+    // passes, so pipelines built for one also work in the other.
+    struct SceneDrawTarget {
+        VkRenderPass          renderPass  = VK_NULL_HANDLE;
+        uint32_t              subpass     = 0;
+        VkSampleCountFlagBits samples     = VK_SAMPLE_COUNT_1_BIT;
+        VkFormat              colorFormat = VK_FORMAT_UNDEFINED;  // linear HDR
+        VkFormat              depthFormat = VK_FORMAT_UNDEFINED;
+    };
+    SceneDrawTarget sceneDrawTarget() const;
+
+    // Records extra shadow casters into the cube of every shadow-casting
+    // light, after the renderer's opaque casters and before its transparent
+    // ones (so glass behind them cannot tint them), so geometry drawn through
+    // setSceneDraw() can also cast shadows. Without multiview it is called
+    // once per cube face, with that face's view; with multiview once for all
+    // of them, and the recorder's vertex shader reads gl_ViewIndex
+    // (SV_ViewID) for the view. For view v, light v / 6, the shader writes:
+    //   clip position  faceViewProj[v] * world
+    //   colour R       clamp(length(world - lightPos[v / 6].xyz) / lightPos[v / 6].w, 0, 1)
+    // into colour attachment 0 with only R in the write mask, and nothing into
+    // the other attachments (write mask 0). Depth test and write on, LESS. The
+    // viewport and scissor are set to the face; the pipeline, descriptor sets
+    // and vertex buffers are the recorder's to bind, and the renderer rebinds
+    // its own afterwards. Pipelines must be built against shadowDrawTarget().
+    // Not called at all when Config::shadowLightCount is 0, and called
+    // Config::benchRepeat times over when that repeats the passes.
+    struct ShadowDrawContext {
+        uint32_t         view      = 0;  // the face this call is for; UINT32_MAX with multiview
+        uint32_t         viewCount = 0;  // six per shadow-casting light (six for none)
+        const glm::mat4* faceViewProj = nullptr;  // viewCount of them
+        const glm::vec4* lightPos     = nullptr;  // per light: xyz position, w far plane
+    };
+    using ShadowDrawRecorder = std::function<void(VkCommandBuffer, const ShadowDrawContext&)>;
+    void setShadowDraw(ShadowDrawRecorder draw) { shadowDraw_ = std::move(draw); }
+    // Where setShadowDraw()'s draws are recorded. Fixed for the renderer's
+    // lifetime, setScene() included.
+    struct ShadowDrawTarget {
+        VkRenderPass renderPass           = VK_NULL_HANDLE;
+        uint32_t     subpass              = 0;
+        uint32_t     colorAttachmentCount = 1;
+        VkFormat     colorFormat          = VK_FORMAT_UNDEFINED;
+        VkFormat     depthFormat          = VK_FORMAT_UNDEFINED;
+        // One pass broadcasts to every view (viewMask covers viewCount views).
+        bool         multiview            = false;
+        uint32_t     viewCount            = 0;  // at least one cube, even with no shadow lights
+        uint32_t     size                 = 0;  // a face's width and height
+    };
+    ShadowDrawTarget shadowDrawTarget() const;
     // True when depth of field was built, so FrameContext::dof takes effect.
     // It is decided once, at construction: a run that did not ask for it (a
     // screenshot without --dof) or a device that cannot do it builds nothing,
@@ -164,6 +229,19 @@ public:
     std::vector<std::string> shaderTechniques() const { return shaders_->techniqueNames(); }
 
     const SceneData& scene() const { return scene_; }
+
+    // Replaces the scene and keeps everything that does not depend on it:
+    // shaders, pipelines, render passes, shadow cubes, size-dependent images
+    // and the hooks. Far cheaper than a new Renderer, which compiles every
+    // pipeline again. Only the kinds of material decide passes, so the new
+    // scene must agree with the current one on whether any surface is
+    // transparent and whether any is frosted; otherwise this throws
+    // std::invalid_argument and keeps the current scene. Any other exception
+    // (an upload that fails, a texture slot naming a missing sampler) comes
+    // after the old scene's resources are gone and leaves the renderer
+    // unusable; destroy it then. Waits for the device to go idle, so call it
+    // between frames, as setTargetExtent().
+    void setScene(SceneData scene);
 
     // Replaces one material's editable values and re-stamps every instance that
     // uses it. The only mutation path the UI has, and single on purpose: it is
@@ -355,6 +433,10 @@ private:
     void createMaterialResources();
     void createPipelines();
     void createSceneBuffers();
+    // What setScene() replaces: the textures and material sets, the geometry
+    // and instance buffers, and the per-frame instance copies.
+    void createFrameSceneBuffers();
+    void destroySceneResources();
     void createFrameResources();
     void createSwapchainDependents();
     void destroySwapchainDependents();
@@ -400,6 +482,7 @@ private:
     VkBuffer animatedOpaque_ = VK_NULL_HANDLE;
     VkBuffer animatedShadow_ = VK_NULL_HANDLE;
     void recordLightMarker(VkCommandBuffer cmd, FrameResources& frame);
+    void recordSceneDraw(VkCommandBuffer cmd, const VkViewport& viewport, const VkRect2D& scissor);
     // One draw per object, in the back-to-front order computed this frame.
     void recordTransparent(VkCommandBuffer cmd, FrameResources& frame);
     // Transparent casters, accumulating into the shadow cube's GBA channels.
@@ -529,6 +612,8 @@ private:
     // Set 1: one material's maps and the constants that go with them.
     VkDescriptorSetLayout materialSetLayout_         = VK_NULL_HANDLE;
     VkDescriptorPool      descriptorPool_            = VK_NULL_HANDLE;
+    // The material sets' own pool, replaced with them by setScene().
+    VkDescriptorPool      materialPool_              = VK_NULL_HANDLE;
 
     // ---------------------------------------------------------------- textures
     // One GPU image per (scene image, colour space) pair actually asked for.
@@ -568,6 +653,8 @@ private:
     VkPipeline       dofFillPipeline_      = VK_NULL_HANDLE;
     VkPipeline       tonemapDofPipeline_   = VK_NULL_HANDLE;
     OverlayRecorder  overlay_;
+    SceneDrawRecorder sceneDraw_;
+    ShadowDrawRecorder shadowDraw_;
     VkPipeline       shadowTransmittancePipeline_ = VK_NULL_HANDLE;
     VkPipeline       shadowPipeline_       = VK_NULL_HANDLE;
 

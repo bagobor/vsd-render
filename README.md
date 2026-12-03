@@ -76,7 +76,7 @@ renderer.drawFrame(frame);             // view, projection, lights, exposure
 
 [docs/library.md](docs/library.md) is the guide: the classes and their
 lifetimes, scenes and materials, meshes in code, editing after construction,
-properties, drawing without a swapchain, overlays, culling and validation.
+properties, drawing without a swapchain, overlays, drawing into the scene, culling and validation.
 
 [vulkan-shadow-demo](https://github.com/bagobor/vulkan-shadow-demo) is a larger
 program built on it, with JSON scenes, an ImGui panel and a browser version.

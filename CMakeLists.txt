@@ -7,6 +7,15 @@ project(vsd_render LANGUAGES CXX)
 # unless these are switched on.
 option(VSD_BUILD_EXAMPLES "Build the examples that use vsd::render" ${PROJECT_IS_TOP_LEVEL})
 option(VSD_BUILD_TESTS    "Build the CPU checks run by ctest" ${PROJECT_IS_TOP_LEVEL})
+# A host program that already compiles cgltf's and stb_image's implementations
+# (CGLTF_IMPLEMENTATION, STB_IMAGE_IMPLEMENTATION) turns this off, so the two
+# copies do not collide at link time; the library then uses the host's.
+option(VSD_THIRD_PARTY_IMPLEMENTATIONS "Compile cgltf's and stb_image's implementations into vsd::render" ON)
+# The examples and tests link nothing else that provides cgltf and stb_image.
+if(NOT VSD_THIRD_PARTY_IMPLEMENTATIONS AND (VSD_BUILD_EXAMPLES OR VSD_BUILD_TESTS))
+    message(FATAL_ERROR "VSD_THIRD_PARTY_IMPLEMENTATIONS=OFF needs VSD_BUILD_EXAMPLES and "
+                        "VSD_BUILD_TESTS off: they have no cgltf or stb_image implementation")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -172,6 +181,9 @@ target_link_libraries(vsd_render
 # work with no setup.
 target_compile_definitions(vsd_render PRIVATE
     SHADER_BUILD_DIR="${SHADER_OUT_DIR}")
+if(NOT VSD_THIRD_PARTY_IMPLEMENTATIONS)
+    target_compile_definitions(vsd_render PRIVATE VSD_NO_THIRD_PARTY_IMPLEMENTATIONS)
+endif()
 # A program with JSON scenes can name its asset folder here; loadSceneFile()
 # then also looks in <VSD_ASSET_DIR>/scenes, wherever the program runs from.
 set(VSD_ASSET_DIR "" CACHE PATH "Asset folder scene files are also looked up in (optional)")

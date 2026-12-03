@@ -2,7 +2,11 @@
 
 #include "texture_loader.hpp"
 
+// VSD_THIRD_PARTY_IMPLEMENTATIONS=OFF leaves the implementation to a host
+// program that already compiles one (two would collide at link time).
+#ifndef VSD_NO_THIRD_PARTY_IMPLEMENTATIONS
 #define CGLTF_IMPLEMENTATION
+#endif
 #include <cgltf.h>
 
 #include <glm/gtc/matrix_inverse.hpp>
