@@ -65,6 +65,9 @@ void registerFrame() {
         .prop("exposure", &FrameContext::exposure,
               "label=Exposure;min=0.05;max=16;log=1;format=%.3f x;"
               "help=Linear scale before the tonemap curve.")
+        .prop("skyColor", &FrameContext::skyColor,
+              "label=Sky colour;editor=color;"
+              "help=The background, and the colour fog fades towards.")
         .prop("animationTime", &FrameContext::animationTime,
               "label=Animation time;min=0;step=0.01;format=%.2f s;"
               "help=Seconds on the glTF animation clock.");
@@ -135,6 +138,8 @@ void registerConfig() {
         .prop("dynamicObjects", &Config::dynamicObjects,
               "label=Movable objects;fixed=1;"
               "help=Keeps per-frame instance copies so Renderer::setObjectTransform works.")
+        .prop("lightMarkers", &Config::lightMarkers,
+              "label=Light markers;fixed=1;help=Draws a small box at each live light.")
         .prop("shadowNear", &Config::shadowNear, "label=Shadow near;min=0.01;step=0.01;fixed=1")
         .prop("shadowFar", &Config::shadowFar, "label=Shadow far;min=1;step=1;fixed=1")
         .prop("constBias", &Config::constBias,

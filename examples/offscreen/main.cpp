@@ -183,6 +183,9 @@ struct Frames {
     std::vector<uint8_t> full;   // kExtent
     std::vector<uint8_t> small;  // after setTargetExtent
     VkExtent2D           smallExtent{};
+    std::vector<uint8_t> hooked;  // small, with a Renderer::setSceneDraw block
+    VkRect2D             hookRect{};
+    uint32_t             hookCalls = 0;
     std::string          deviceName;
     // What the validation layer reported through vsd::Device's own messenger.
     bool                 validationActive = false;
@@ -222,6 +225,28 @@ Frames renderImageMode(bool validation) {
         recordCopy(cmd, smallImage, smallReadback, out.smallExtent);
         device.endOneTimeCommands(cmd);
         out.small = pixelsOf(smallReadback);
+
+        // The same frame with a scene draw: it clears a block of the scene's
+        // HDR colour, so that block changes and nothing else does.
+        out.hookRect = {{static_cast<int32_t>(out.smallExtent.width / 4),
+                         static_cast<int32_t>(out.smallExtent.height / 4)},
+                        {out.smallExtent.width / 4, out.smallExtent.height / 4}};
+        renderer.setSceneDraw([&out](VkCommandBuffer drawCmd) {
+            VkClearAttachment clear{};
+            clear.aspectMask      = VK_IMAGE_ASPECT_COLOR_BIT;
+            clear.colorAttachment = 0;
+            clear.clearValue.color = {{4.0f, 0.0f, 4.0f, 1.0f}};
+            const VkClearRect rect{out.hookRect, 0, 1};
+            vkCmdClearAttachments(drawCmd, 1, &clear, 1, &rect);
+            ++out.hookCalls;
+        });
+        renderer.render(frameAt(0, out.smallExtent), {smallImage.handle, smallImage.view});
+        renderer.finish();
+        renderer.setSceneDraw(nullptr);
+        cmd = device.beginOneTimeCommands();
+        recordCopy(cmd, smallImage, smallReadback, out.smallExtent);
+        device.endOneTimeCommands(cmd);
+        out.hooked = pixelsOf(smallReadback);
         device.destroyBuffer(smallReadback);
         destroyImage(device, smallImage);
     }
@@ -636,6 +661,28 @@ int main(int argc, char** argv) {
                   << image.smallExtent.height << "): " << smallColours << " distinct colours\n";
         if (smallColours < 256) {
             std::cerr << "FAIL: the frame after setTargetExtent() is near-blank\n";
+            ++failures;
+        }
+        // The scene draw changed its block and nothing outside it.
+        size_t inside = 0, outside = 0;
+        const VkRect2D& r = image.hookRect;
+        for (uint32_t y = 0; y < image.smallExtent.height; ++y) {
+            for (uint32_t x = 0; x < image.smallExtent.width; ++x) {
+                const size_t at = (static_cast<size_t>(y) * image.smallExtent.width + x) * 4;
+                const bool   in = x >= static_cast<uint32_t>(r.offset.x) &&
+                                y >= static_cast<uint32_t>(r.offset.y) &&
+                                x < r.offset.x + r.extent.width &&
+                                y < r.offset.y + r.extent.height;
+                const bool changed = std::memcmp(&image.hooked[at], &image.small[at], 4) != 0;
+                (in ? inside : outside) += changed;
+            }
+        }
+        const size_t blockPixels = static_cast<size_t>(r.extent.width) * r.extent.height;
+        std::cout << "setSceneDraw(): " << inside << "/" << blockPixels
+                  << " block pixels changed, " << outside << " outside, " << image.hookCalls
+                  << " call" << (image.hookCalls == 1 ? "" : "s") << "\n";
+        if (image.hookCalls != 1 || inside < blockPixels * 9 / 10 || outside != 0) {
+            std::cerr << "FAIL: the scene draw did not land in its block alone\n";
             ++failures;
         }
         if (strict) {

@@ -104,6 +104,9 @@ struct FrameContext {
     glm::vec3 ambientColor{0.42f, 0.52f, 0.72f};
     float     ambientIntensity = 0.26f;
     float     exposure         = 1.0f;
+    // Linear sky colour: the background, and what fog fades distant surfaces
+    // towards, so the fogged horizon and the empty background meet.
+    glm::vec3 skyColor{0.055f, 0.065f, 0.085f};
     // Seconds on the glTF animation clock; looped per animation by the
     // evaluator, so it may grow without bound.
     float     animationTime    = 0.0f;

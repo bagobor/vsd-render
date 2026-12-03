@@ -132,6 +132,30 @@ public:
     // setTargetExtent() keep the format, so the pass (and any overlay pipeline
     // compiled for it) stays valid.
     VkRenderPass overlayRenderPass() const { return tonemapRenderPass_; }
+
+    // Records extra draws into the scene itself: into the linear HDR colour
+    // target, depth-tested against the scene's depth buffer, before
+    // tonemapping. It runs last in the scene, after the transparent surfaces,
+    // so blended geometry drawn here (particles, effects, debug lines)
+    // composites over everything the renderer drew. What it draws is lit,
+    // exposed and tonemapped like the rest of the frame, casts no shadows and
+    // is not seen through frosted glass. The viewport and scissor are set to
+    // the whole target; anything else bound is the recorder's to set.
+    // Pipelines must be built against sceneDrawTarget().
+    using SceneDrawRecorder = std::function<void(VkCommandBuffer)>;
+    void setSceneDraw(SceneDrawRecorder draw) { sceneDraw_ = std::move(draw); }
+    // Where setSceneDraw()'s draws are recorded. Fixed for the renderer's
+    // lifetime; two renderers made with the same Config, device and kinds of
+    // material (whether any is transparent or frosted) return compatible
+    // passes, so pipelines built for one also work in the other.
+    struct SceneDrawTarget {
+        VkRenderPass          renderPass  = VK_NULL_HANDLE;
+        uint32_t              subpass     = 0;
+        VkSampleCountFlagBits samples     = VK_SAMPLE_COUNT_1_BIT;
+        VkFormat              colorFormat = VK_FORMAT_UNDEFINED;  // linear HDR
+        VkFormat              depthFormat = VK_FORMAT_UNDEFINED;
+    };
+    SceneDrawTarget sceneDrawTarget() const;
     // True when depth of field was built, so FrameContext::dof takes effect.
     // It is decided once, at construction: a run that did not ask for it (a
     // screenshot without --dof) or a device that cannot do it builds nothing,
@@ -400,6 +424,7 @@ private:
     VkBuffer animatedOpaque_ = VK_NULL_HANDLE;
     VkBuffer animatedShadow_ = VK_NULL_HANDLE;
     void recordLightMarker(VkCommandBuffer cmd, FrameResources& frame);
+    void recordSceneDraw(VkCommandBuffer cmd, const VkViewport& viewport, const VkRect2D& scissor);
     // One draw per object, in the back-to-front order computed this frame.
     void recordTransparent(VkCommandBuffer cmd, FrameResources& frame);
     // Transparent casters, accumulating into the shadow cube's GBA channels.
@@ -568,6 +593,7 @@ private:
     VkPipeline       dofFillPipeline_      = VK_NULL_HANDLE;
     VkPipeline       tonemapDofPipeline_   = VK_NULL_HANDLE;
     OverlayRecorder  overlay_;
+    SceneDrawRecorder sceneDraw_;
     VkPipeline       shadowTransmittancePipeline_ = VK_NULL_HANDLE;
     VkPipeline       shadowPipeline_       = VK_NULL_HANDLE;
 

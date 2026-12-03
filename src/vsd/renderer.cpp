@@ -2712,9 +2712,6 @@ void Renderer::recreateSwapchain() {
 }
 
 namespace {
-// Linear-space sky/fog colour; also used as the clear colour so the fogged
-// horizon and the empty background meet seamlessly.
-constexpr glm::vec3 kSkyColor{0.055f, 0.065f, 0.085f};
 constexpr float     kFogDensity       = 0.0016f;
 // Frosting reaches full softness at a quarter blur; past that only the radius
 // grows. Ramping rather than switching keeps blur = 0.01 from jumping.
@@ -2738,7 +2735,7 @@ void Renderer::updateUniforms(FrameResources& frame, const FrameContext& frameCo
     uniforms.lights = glm::vec4(static_cast<float>(config_.lightCount),
                                 static_cast<float>(config_.shadowLightCount), 0.0f, 0.0f);
     uniforms.ambient    = glm::vec4(frameContext.ambientColor, frameContext.ambientIntensity);
-    uniforms.fog        = glm::vec4(kSkyColor, kFogDensity);
+    uniforms.fog        = glm::vec4(frameContext.skyColor, kFogDensity);
     uniforms.params     = glm::vec4(
         config_.constBias, config_.normalBias,
         // One shadow texel spans 2*distance/size world units on a 90-degree face.
@@ -3292,11 +3289,12 @@ void Renderer::updateBackdrop(VkCommandBuffer cmd) {
 }
 
 void Renderer::recordScenePass(VkCommandBuffer cmd, FrameResources& frame,
-                               const FrameContext& /*frameContext*/) {
+                               const FrameContext& frameContext) {
     const VkExtent2D extent = this->extent();
 
     std::vector<VkClearValue> clears(msaaSamples_ != VK_SAMPLE_COUNT_1_BIT ? 3 : 2);
-    clears[0].color        = {{kSkyColor.r, kSkyColor.g, kSkyColor.b, 1.0f}};
+    const glm::vec3& sky   = frameContext.skyColor;
+    clears[0].color        = {{sky.r, sky.g, sky.b, 1.0f}};
     clears[1].depthStencil = {1.0f, 0};
     if (clears.size() == 3) clears[2].color = clears[0].color;
 
@@ -3326,7 +3324,7 @@ void Renderer::recordScenePass(VkCommandBuffer cmd, FrameResources& frame,
         // surfaces are excluded - they must not occlude what is behind them.
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depthPipeline_);
         recordOpaque(cmd, true, cameraOpaqueDraws_);
-        recordLightMarker(cmd, frame);
+        if (config_.lightMarkers) recordLightMarker(cmd, frame);
         vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     }
 
@@ -3334,13 +3332,14 @@ void Renderer::recordScenePass(VkCommandBuffer cmd, FrameResources& frame,
     // blending happens.
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeline_);
     recordOpaque(cmd, true, cameraOpaqueDraws_);
-    recordLightMarker(cmd, frame);
+    if (config_.lightMarkers) recordLightMarker(cmd, frame);
 
     // Then transparent surfaces, blended back to front with depth writes off -
     // unless refraction split them into a second pass, which cannot start until
     // this one's colour has been copied into the backdrop.
     if (!useRefraction_) {
         recordTransparent(cmd, frame);
+        recordSceneDraw(cmd, viewport, scissor);
         vkCmdEndRenderPass(cmd);
         return;
     }
@@ -3363,8 +3362,33 @@ void Renderer::recordScenePass(VkCommandBuffer cmd, FrameResources& frame,
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipelineLayout_, 0, 1,
                             &frame.descriptorSet, 0, nullptr);
     recordTransparent(cmd, frame);
+    recordSceneDraw(cmd, viewport, scissor);
 
     vkCmdEndRenderPass(cmd);
+}
+
+void Renderer::recordSceneDraw(VkCommandBuffer cmd, const VkViewport& viewport,
+                               const VkRect2D& scissor) {
+    if (!sceneDraw_) return;
+    // The transparent draws may have changed neither, but the recorder is
+    // promised the whole target whatever ran before it.
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    sceneDraw_(cmd);
+}
+
+Renderer::SceneDrawTarget Renderer::sceneDrawTarget() const {
+    SceneDrawTarget target;
+    // The hook runs in whichever pass ends the scene: the refraction half when
+    // the scene was split, else the scene pass's shading subpass. The DoF
+    // twins differ from these only in store ops and layouts, so they are
+    // compatible and need no entry of their own.
+    target.renderPass  = useRefraction_ ? refractRenderPass_ : sceneRenderPass_;
+    target.subpass     = !useRefraction_ && useDepthPrepass_ ? 1u : 0u;
+    target.samples     = msaaSamples_;
+    target.colorFormat = hdrFormat_;
+    target.depthFormat = depthFormat_;
+    return target;
 }
 
 void Renderer::recordTonemap(VkCommandBuffer cmd, FrameResources& frame,

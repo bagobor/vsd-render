@@ -1,6 +1,8 @@
 #include "texture_loader.hpp"
 
+#ifndef VSD_NO_THIRD_PARTY_IMPLEMENTATIONS  // see gltf_loader.cpp
 #define STB_IMAGE_IMPLEMENTATION
+#endif
 // The decoder is fed from memory in every case - a GLB keeps its images in a
 // buffer view, and a .gltf's neighbouring files are read by readBinaryFile so
 // that one error message covers both. stb_image's own stdio path would be a

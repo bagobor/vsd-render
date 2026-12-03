@@ -28,8 +28,11 @@ if(NOT TARGET nlohmann_json::nlohmann_json AND NOT nlohmann_json_FOUND)
     target_include_directories(nlohmann_json INTERFACE "${NLOHMANN_INCLUDE_DIR}")
 endif()
 
-find_package(glm CONFIG QUIET)
-if(NOT glm_FOUND)
+# A parent project that already has glm::glm keeps its own.
+if(NOT TARGET glm::glm)
+    find_package(glm CONFIG QUIET)
+endif()
+if(NOT TARGET glm::glm AND NOT glm_FOUND)
     message(STATUS "glm not found locally - fetching it")
     FetchContent_Declare(glm
         GIT_REPOSITORY https://github.com/g-truc/glm.git

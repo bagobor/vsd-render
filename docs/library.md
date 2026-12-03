@@ -377,6 +377,48 @@ and shut down before destroying it; vulkan-shadow-demo's
 [`src/app.cpp`](https://github.com/bagobor/vulkan-shadow-demo/blob/main/src/app.cpp)
 (`startUiBackend` / `stopUiBackend`) does this for its panel.
 
+## Drawing into the scene
+
+An overlay sits on top of the finished picture. Geometry that belongs in the
+world (particles, effects, debug lines that should hide behind walls) goes
+into the scene instead:
+
+```cpp
+const vsd::Renderer::SceneDrawTarget target = renderer.sceneDrawTarget();
+// build pipelines for target.renderPass, subpass target.subpass,
+// target.samples samples, colour target.colorFormat, depth target.depthFormat
+renderer.setSceneDraw([&](VkCommandBuffer cmd) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, particlePipeline);
+    // ... your own descriptor sets, buffers and draws
+});
+```
+
+The recorder runs at the end of the scene, after the transparent surfaces,
+with the viewport and scissor set to the whole target and nothing else bound
+that it can rely on. It draws into the linear HDR colour target and tests
+against the scene's depth buffer, so what it draws is hidden by the scene's
+surfaces, blends over everything the renderer drew, and is exposed and
+tonemapped with the rest of the frame. It casts no shadows and is not seen
+through frosted glass. Write linear colour; values over 1 are fine.
+
+`sceneDrawTarget()` is fixed for a renderer's lifetime. Two renderers built
+with the same `Config` on the same device, whose scenes agree on whether any
+material is transparent or frosted, return compatible passes, so pipelines
+built for one also draw in the other: a program that rebuilds its renderer for
+a new scene can keep its pipelines. `examples/offscreen` checks that a scene
+draw lands where it should and nowhere else.
+
+Two more per-program settings go with it: `FrameContext::skyColor` is the
+background and the colour fog fades towards, and `Config::lightMarkers = false`
+hides the small box the renderer draws at each light.
+
+### Sharing cgltf and stb_image
+
+The library compiles cgltf's and stb_image's implementations. A program that
+compiles them itself sets `VSD_THIRD_PARTY_IMPLEMENTATIONS` off before adding
+the library, so the two copies do not collide at link time; the library then
+uses the program's (cgltf v1.15 or a compatible version, and stb_image 2.x).
+
 ## Culling and validation
 
 ```cpp
@@ -415,6 +457,8 @@ watches it.
 
 ## Limits
 
+- Geometry drawn with `setSceneDraw()` is not lit, shadowed or culled by the
+  renderer; it is the recorder's own.
 - One render target per renderer: one format, one extent at a time, and either
   a swapchain or caller images, chosen at construction.
 - `recordFrame()` needs the command buffer on a queue of the adopted device's
