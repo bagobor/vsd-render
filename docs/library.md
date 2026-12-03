@@ -433,8 +433,9 @@ renderer.setShadowDraw([&](VkCommandBuffer cmd, const vsd::Renderer::ShadowDrawC
 
 The fragment shader writes `clamp(length(world - lightPos.xyz) / lightPos.w,
 0, 1)` into the first attachment's red channel, which is what the renderer's
-own casters write. The recorder runs after the renderer's casters, only when
-some light casts shadows, with the viewport set to the face.
+own casters write. The recorder runs after the renderer's opaque casters and
+before its transparent ones, so glass behind your geometry cannot tint it,
+only when some light casts shadows, with the viewport set to the face.
 `examples/offscreen` checks the call count and the context it gets.
 
 Two more per-program settings go with it: `FrameContext::skyColor` is the

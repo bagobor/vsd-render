@@ -11,6 +11,11 @@ option(VSD_BUILD_TESTS    "Build the CPU checks run by ctest" ${PROJECT_IS_TOP_L
 # (CGLTF_IMPLEMENTATION, STB_IMAGE_IMPLEMENTATION) turns this off, so the two
 # copies do not collide at link time; the library then uses the host's.
 option(VSD_THIRD_PARTY_IMPLEMENTATIONS "Compile cgltf's and stb_image's implementations into vsd::render" ON)
+# The examples and tests link nothing else that provides cgltf and stb_image.
+if(NOT VSD_THIRD_PARTY_IMPLEMENTATIONS AND (VSD_BUILD_EXAMPLES OR VSD_BUILD_TESTS))
+    message(FATAL_ERROR "VSD_THIRD_PARTY_IMPLEMENTATIONS=OFF needs VSD_BUILD_EXAMPLES and "
+                        "VSD_BUILD_TESTS off: they have no cgltf or stb_image implementation")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

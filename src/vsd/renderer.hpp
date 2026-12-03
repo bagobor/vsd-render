@@ -137,9 +137,10 @@ public:
     // target, depth-tested against the scene's depth buffer, before
     // tonemapping. It runs last in the scene, after the transparent surfaces,
     // so blended geometry drawn here (particles, effects, debug lines)
-    // composites over everything the renderer drew. What it draws is lit,
-    // exposed and tonemapped like the rest of the frame, casts no shadows and
-    // is not seen through frosted glass. The viewport and scissor are set to
+    // composites over everything the renderer drew. The renderer does not
+    // light it - its shaders are the recorder's - but it is exposed and
+    // tonemapped like the rest of the frame; it casts shadows only through
+    // setShadowDraw() and is not seen through frosted glass. The viewport and scissor are set to
     // the whole target; anything else bound is the recorder's to set.
     // Pipelines must be built against sceneDrawTarget().
     using SceneDrawRecorder = std::function<void(VkCommandBuffer)>;
@@ -158,7 +159,8 @@ public:
     SceneDrawTarget sceneDrawTarget() const;
 
     // Records extra shadow casters into the cube of every shadow-casting
-    // light, after the renderer's own casters, so geometry drawn through
+    // light, after the renderer's opaque casters and before its transparent
+    // ones (so glass behind them cannot tint them), so geometry drawn through
     // setSceneDraw() can also cast shadows. Without multiview it is called
     // once per cube face, with that face's view; with multiview once for all
     // of them, and the recorder's vertex shader reads gl_ViewIndex
@@ -231,8 +233,11 @@ public:
     // pipeline again. Only the kinds of material decide passes, so the new
     // scene must agree with the current one on whether any surface is
     // transparent and whether any is frosted; otherwise this throws
-    // std::invalid_argument and keeps the current scene. Waits for the device
-    // to go idle, so call it between frames, as setTargetExtent().
+    // std::invalid_argument and keeps the current scene. Any other exception
+    // (an upload that fails, a texture slot naming a missing sampler) comes
+    // after the old scene's resources are gone and leaves the renderer
+    // unusable; destroy it then. Waits for the device to go idle, so call it
+    // between frames, as setTargetExtent().
     void setScene(SceneData scene);
 
     // Replaces one material's editable values and re-stamps every instance that

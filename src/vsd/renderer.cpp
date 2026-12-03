@@ -1566,7 +1566,9 @@ void Renderer::createMaterialResources() {
     // ------------------------------------------------------ the descriptor sets
     {
         // Exactly one set per texture set; the bindings say what each holds.
-        const auto materialSetCount = static_cast<uint32_t>(scene_.textureSets.size());
+        // Never sized for zero: a pool size of zero descriptors is invalid.
+        const uint32_t materialSetCount =
+            std::max(static_cast<uint32_t>(scene_.textureSets.size()), 1u);
         std::map<VkDescriptorType, uint32_t> counts;
         for (const VkDescriptorSetLayoutBinding& binding : shaders_->descriptorBindingsFor(
                  sceneSetTechniques(dofAvailable_, msaaSamples_ != VK_SAMPLE_COUNT_1_BIT), 1)) {
@@ -1575,7 +1577,7 @@ void Renderer::createMaterialResources() {
         std::vector<VkDescriptorPoolSize> poolSizes;
         for (const auto& [type, count] : counts) poolSizes.push_back({type, count});
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        poolInfo.maxSets       = std::max(materialSetCount, 1u);
+        poolInfo.maxSets       = materialSetCount;
         poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
         poolInfo.pPoolSizes    = poolSizes.data();
         VK_CHECK(vkCreateDescriptorPool(dev, &poolInfo, nullptr, &materialPool_));
@@ -3061,11 +3063,9 @@ void Renderer::recordShadowPass(VkCommandBuffer cmd, FrameResources& frame,
             // The light marker is excluded - it surrounds the light itself.
             const size_t list = useMultiview_ ? 0 : viewIndex;
             recordOpaque(cmd, false, shadowOpaqueDraws_[list]);
-            // Then transparent casters, which need the opaque distance and depth
-            // to already be there.
-            recordShadowTransmittance(cmd, shadowTransmittanceDraws_[list]);
-            // The caller's casters last: they bind their own state, and the
-            // next face binds the renderer's again.
+            // The caller's casters are opaque too, so they go before the
+            // transparent ones: glass behind them must fail the depth test, or
+            // its transmittance lands in their texels and tints their lit side.
             if (shadowDraw_) {
                 const auto* uniforms =
                     static_cast<const ShadowUniforms*>(frame.shadowUniforms.mapped);
@@ -3074,10 +3074,22 @@ void Renderer::recordShadowPass(VkCommandBuffer cmd, FrameResources& frame,
                 context.viewCount    = shadowViewCount_;
                 context.faceViewProj = uniforms->faceViewProj;
                 context.lightPos     = uniforms->lightPos;
+                shadowDraw_(cmd, context);
+                // The recorder bound its own state; put back what the
+                // transmittance draws rely on (they bind their pipeline and
+                // vertex buffers themselves).
                 vkCmdSetViewport(cmd, 0, 1, &viewport);
                 vkCmdSetScissor(cmd, 0, 1, &scissor);
-                shadowDraw_(cmd, context);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        shadowPipelineLayout_, 0, 1, &frame.shadowDescriptorSet,
+                                        0, nullptr);
+                vkCmdPushConstants(cmd, shadowPipelineLayout_, shadowPushStages_, 0,
+                                   sizeof(push), &push);
+                vkCmdBindIndexBuffer(cmd, indexBuffer_.handle, 0, VK_INDEX_TYPE_UINT32);
             }
+            // Then transparent casters, which need every opaque distance and
+            // depth to already be there.
+            recordShadowTransmittance(cmd, shadowTransmittanceDraws_[list]);
         }
 
         vkCmdEndRenderPass(cmd);
