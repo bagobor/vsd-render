@@ -1,6 +1,6 @@
 #pragma once
 
-// The CPU side of the uniform blocks in shaders/demo.slang, and what the app
+// The CPU side of the uniform blocks in shaders/vsd.slang, and what the app
 // hands the renderer each frame. Shared by the Vulkan renderer and the WebGPU
 // one in src/web/, which fill the same blocks for the same shader source.
 
@@ -31,12 +31,12 @@ struct SceneUniforms {
     glm::vec4 lights;      // live light count, shadow-casting count, unused, unused
 };
 
-// Must match ShadowUniforms in shaders/demo.slang. Six mat4s exceed the
+// Must match ShadowUniforms in shaders/vsd.slang. Six mat4s exceed the
 // 128-byte push constant size Vulkan guarantees, so they go in a UBO.
 // The shader's float4 arrays are written out with a literal size, because a
 // Slang module cannot include this header. If kMaxLights changes,
-// shaders/demo.slang has to change with it.
-static_assert(kMaxLights == 8, "shaders/demo.slang sizes its light arrays for eight");
+// shaders/vsd.slang has to change with it.
+static_assert(kMaxLights == 8, "shaders/vsd.slang sizes its light arrays for eight");
 
 struct ShadowUniforms {
     // Six faces per light, laid out light-major, so view index / 6 is the light
@@ -48,7 +48,7 @@ struct ShadowUniforms {
     glm::vec4 lightPos[kMaxLights];
 };
 
-// Must match MaterialUniforms in shaders/demo.slang: the texture-side half of
+// Must match MaterialUniforms in shaders/vsd.slang: the texture-side half of
 // a glTF material, one block per texture set.
 //
 // The PBR factors - base colour, metallic, roughness - are deliberately NOT
@@ -66,7 +66,7 @@ struct MaterialUniforms {
     glm::vec4 scales;    // x = normal scale, y = occlusion strength
 };
 
-// Must match ShadowPushConstants in shaders/demo.slang.
+// Must match ShadowPushConstants in shaders/vsd.slang.
 struct ShadowPushConstants {
     // Which of the shadow-casting lights' six views this draw is for. Multiview reads the
     // same number from SV_ViewID instead and ignores this.
@@ -79,7 +79,7 @@ struct LightState {
     float     intensity = 1.0f;
 };
 
-// Must match DofUniforms in shaders/demo.slang (std140). Every member is a
+// Must match DofUniforms in shaders/vsd.slang (std140). Every member is a
 // vec4, so the layout is the declaration order with no padding.
 struct DofUniforms {
     glm::vec4 lens;     // K, focus distance, radius cap (full px), debug view

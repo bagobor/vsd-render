@@ -131,7 +131,7 @@ inline float dofSpread(float dist, float reach) {
 // How many taps of an n-ring table a disc of radius `coc` covers, with the
 // same soft edge the gather uses. Ring k sits at k*R/(n+0.5) and its weights
 // sum to 8k, so dividing a sample's weight by this shares its energy exactly
-// among the taps it reaches. Mirrors dofTapsWithin() in shaders/demo.slang.
+// among the taps it reaches. Mirrors dofTapsWithin() in shaders/vsd.slang.
 inline float tapsWithin(float radius, int rings, float coc) {
     float n = 1.0f;  // the centre tap: spread(0, coc) = 1 for coc >= 0
     for (int k = 1; k <= rings; ++k)

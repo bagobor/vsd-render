@@ -3,8 +3,9 @@
 Everything under `src/vsd/` builds as one static library, `vsd::render`: the
 Vulkan device and swapchain, the renderer with its shadows, transparency,
 frosted glass, HDR and depth of field, the scene builder, the glTF loader and a
-builder for meshes made in code. The demo (`src/app.*`, `src/main.cpp`), its
-ImGui panel and the browser build are users of that library, not part of it.
+builder for meshes made in code.
+[vulkan-shadow-demo](https://github.com/bagobor/vulkan-shadow-demo), with its
+JSON scenes, ImGui panel and browser build, is a program built on it.
 
 [`examples/mesh_viewer`](../examples/mesh_viewer/main.cpp) is a complete program
 of about 250 lines that uses nothing else from this repository.
@@ -16,10 +17,10 @@ all, into images it owns and into another engine's command buffers (see
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(vsd
-    GIT_REPOSITORY https://github.com/bagobor/vulkan-shadow-demo.git
+FetchContent_Declare(vsd_render
+    GIT_REPOSITORY https://github.com/bagobor/vsd-render.git
     GIT_TAG        main)            # pin a commit for reproducible builds
-FetchContent_MakeAvailable(vsd)     # or add_subdirectory(path/to/vulkan-shadow-demo)
+FetchContent_MakeAvailable(vsd_render)  # or add_subdirectory(path/to/vsd-render)
 
 add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE vsd::render glfw)
@@ -27,20 +28,24 @@ vsd_copy_shaders(my_app)            # puts shaders/ next to the executable
 ```
 
 Included as a subproject, it builds only the library and its compiled shaders:
-the demo, the example and the tests are off (`VSD_BUILD_DEMO`,
-`VSD_BUILD_EXAMPLES`, `VSD_BUILD_TESTS`), and neither GLFW nor Dear ImGui is
-fetched. Bring your own windowing; GLFW is what the example uses. The library
+the examples and the tests are off (`VSD_BUILD_EXAMPLES`, `VSD_BUILD_TESTS`),
+and neither GLFW nor Dear ImGui is fetched (set `VSD_FETCH_IMGUI` on to get
+the pinned Dear ImGui for `vsd/imgui_properties.hpp`). Bring your own windowing; GLFW is what the example uses. The library
 needs the Vulkan SDK headers and loader, links `Vulkan::Vulkan` and `glm::glm`
 publicly, and builds as C++23 while asking only C++20 of the code that
-includes it. CMake 3.21 or newer. Slang is found or downloaded as for the demo
-([building.md](building.md)).
+includes it. CMake 3.21 or newer. `slangc` is found or downloaded as the
+[README](../README.md#building) describes.
+
+A program with JSON scene files can set `VSD_ASSET_DIR` to its asset folder;
+`vsd::loadSceneFile` then also looks in `<VSD_ASSET_DIR>/scenes`, wherever the
+program is started from.
 
 Headers are included as `<vsd/renderer.hpp>`, `<vsd/model_builder.hpp>` and so
 on; everything is in namespace `vsd`.
 
 ### Shaders at run time
 
-The renderer loads `demo.spv`, `demo_single.spv` and their `.techniques`
+The renderer loads `vsd.spv`, `vsd_single.spv` and their `.techniques`
 manifests at construction. It looks, in order, in `Config::shaderDir` (and only
 there, if set), `$VSD_SHADER_DIR`, the build tree it was compiled in,
 `./shaders` and `./build/shaders`. `vsd_copy_shaders(target)` copies them to
@@ -250,7 +255,8 @@ if (vsd::ui::editProperties(edited, options)) renderer.editMaterial(index, edite
 ```
 
 `options.disabledReason` can grey out one property with a tooltip of your own;
-the demo uses it for frost on a surface nothing in the run reads it from. Your
+vulkan-shadow-demo uses it for frost on a surface nothing in the run reads it
+from. Your
 own classes work too: register them with `props::registry::class_<T>()` and the
 same keys.
 
@@ -367,8 +373,9 @@ present (or before the image is left in its final layout, without a swapchain),
 so it is neither tonemapped nor exposed. Pipelines it binds are built
 against `renderer.overlayRenderPass()`, subpass 0, one sample. That pass belongs
 to the renderer, so an overlay backend is initialised after creating a renderer
-and shut down before destroying it; [`src/app.cpp`](../src/app.cpp)
-(`startUiBackend` / `stopUiBackend`) does this for the demo's panel.
+and shut down before destroying it; vulkan-shadow-demo's
+[`src/app.cpp`](https://github.com/bagobor/vulkan-shadow-demo/blob/main/src/app.cpp)
+(`startUiBackend` / `stopUiBackend`) does this for its panel.
 
 ## Culling and validation
 

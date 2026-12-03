@@ -1,11 +1,10 @@
 cmake_minimum_required(VERSION 3.21)
-project(vulkan_shadow_demo LANGUAGES CXX)
+project(vsd_render LANGUAGES CXX)
 
-# The renderer is the library target vsd::render (see docs/library.md); the
-# demo, the examples and the tests are built on top of it. Pulled into another
+# vsd::render, a Vulkan renderer for meshes with materials (docs/library.md).
+# The examples and the tests are built on top of it. Pulled into another
 # project with add_subdirectory() or FetchContent, only the library is built
 # unless these are switched on.
-option(VSD_BUILD_DEMO     "Build the vulkan_shadow_demo program" ${PROJECT_IS_TOP_LEVEL})
 option(VSD_BUILD_EXAMPLES "Build the examples that use vsd::render" ${PROJECT_IS_TOP_LEVEL})
 option(VSD_BUILD_TESTS    "Build the CPU checks run by ctest" ${PROJECT_IS_TOP_LEVEL})
 
@@ -22,10 +21,10 @@ find_package(Vulkan REQUIRED)
 
 include(FetchContent)
 
-if(VSD_BUILD_DEMO OR VSD_BUILD_EXAMPLES)
+if(VSD_BUILD_EXAMPLES AND NOT TARGET glfw)
 find_package(glfw3 3.3 QUIET)
 endif()
-if((VSD_BUILD_DEMO OR VSD_BUILD_EXAMPLES) AND NOT glfw3_FOUND AND NOT TARGET glfw)
+if(VSD_BUILD_EXAMPLES AND NOT glfw3_FOUND AND NOT TARGET glfw)
     message(STATUS "glfw3 not found locally - fetching it")
     set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
     set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -37,16 +36,16 @@ if((VSD_BUILD_DEMO OR VSD_BUILD_EXAMPLES) AND NOT glfw3_FOUND AND NOT TARGET glf
     FetchContent_MakeAvailable(glfw)
 endif()
 
-# ImGui is only the demo's; the library draws no UI of its own.
-set(VSD_FETCH_IMGUI ${VSD_BUILD_DEMO})
+# The library draws no UI of its own. A parent that wants Dear ImGui fetched
+# with the same pin (for vsd/imgui_properties.hpp) sets VSD_FETCH_IMGUI ON.
+if(NOT DEFINED VSD_FETCH_IMGUI)
+    set(VSD_FETCH_IMGUI OFF)
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Dependencies.cmake)
 
-# The Khronos sample models the texture and variant paths are written against.
-# Off by default, because they are 11 MB of third-party CC-BY assets; turned on,
-# they land beside the committed model, which is where assets/scenes/textured.json
-# and assets/scenes/variants.json look for them. Those two scenes are the only
-# ones that need this - every other scene committed here runs without it - and
-# both exit with a "no such file" on the placement if it is off.
+# The Khronos sample model the variant and shadow-twin tests load. Off by
+# default, because it is third-party CC-BY data; without it those two tests
+# report SKIPPED. Downloaded into assets/models/gltf/ (gitignored).
 if(PROJECT_IS_TOP_LEVEL)
 option(VSD_SAMPLE_MODELS
        "Download the Khronos sample models the 'textured' and 'variants' scenes place"
@@ -70,33 +69,9 @@ if(VSD_SAMPLE_MODELS)
             SHOW_PROGRESS)
     endfunction()
 
-    vsd_fetch_sample_model(DamagedHelmet
-        a1e3b04de97b11de564ce6e53b95f02954a297f0008183ac63a4f5974f6b32d8)
     vsd_fetch_sample_model(ChronographWatch
         8e875fcd83efb433afed9ef1c18b2c2b2e075e2bf48371cadfd2a3cf529f1aef)
 endif()
-endif()
-
-# Dear ImGui (fetched in cmake/Dependencies.cmake) ships no build system of its
-# own, so the sources and the two backends this build needs are compiled here.
-# Kept as its own target so its warnings do not have to satisfy this project's
-# -Wall -Wextra.
-if(VSD_BUILD_DEMO)
-add_library(imgui STATIC
-    "${imgui_SOURCE_DIR}/imgui.cpp"
-    "${imgui_SOURCE_DIR}/imgui_draw.cpp"
-    "${imgui_SOURCE_DIR}/imgui_tables.cpp"
-    "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
-    "${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp"
-    "${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp")
-target_include_directories(imgui PUBLIC
-    "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
-# Deliberately NO IMGUI_IMPL_VULKAN_NO_PROTOTYPES here. The backend tests it
-# with #if defined(), so even defining it to 0 switches it to a function-pointer
-# table that then has to be filled by ImGui_ImplVulkan_LoadFunctions - and if it
-# is not, every Vulkan call in the backend is a null pointer. This project links
-# the loader and calls the prototypes directly, like the rest of the code.
-target_link_libraries(imgui PUBLIC Vulkan::Vulkan glfw)
 endif()
 
 # ------------------------------------------------------------ shader compiling
@@ -142,11 +117,11 @@ macro(add_slang_shader OUT_NAME SRC_NAME)
     list(APPEND SPV_FILES ${_spv} ${_manifest})
 endmacro()
 
-# Both rendering techniques live in one .slang file with five entry points.
+# Every technique lives in one .slang file.
 set(SPV_FILES "")
-add_slang_shader(demo demo.slang)
+add_slang_shader(vsd vsd.slang)
 # Same source without the SV_ViewID entry point, for devices lacking multiview.
-add_slang_shader(demo_single demo.slang -DVSD_NO_MULTIVIEW)
+add_slang_shader(vsd_single vsd.slang -DVSD_NO_MULTIVIEW)
 
 add_custom_target(vsd_shaders DEPENDS ${SPV_FILES})
 
@@ -196,8 +171,13 @@ target_link_libraries(vsd_render
 # $VSD_SHADER_DIR are both empty, which is what makes a plain add_subdirectory
 # work with no setup.
 target_compile_definitions(vsd_render PRIVATE
-    SHADER_BUILD_DIR="${SHADER_OUT_DIR}"
-    ASSET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
+    SHADER_BUILD_DIR="${SHADER_OUT_DIR}")
+# A program with JSON scenes can name its asset folder here; loadSceneFile()
+# then also looks in <VSD_ASSET_DIR>/scenes, wherever the program runs from.
+set(VSD_ASSET_DIR "" CACHE PATH "Asset folder scene files are also looked up in (optional)")
+if(VSD_ASSET_DIR)
+    target_compile_definitions(vsd_render PRIVATE ASSET_SOURCE_DIR="${VSD_ASSET_DIR}")
+endif()
 vsd_warnings(vsd_render)
 
 # Where the compiled shaders land, for a parent project that ships them.
@@ -215,21 +195,6 @@ function(vsd_copy_shaders target)
         COMMENT "Copying vsd::render shaders next to ${target}"
         VERBATIM)
 endfunction()
-
-# --------------------------------------------------------------------- program
-if(VSD_BUILD_DEMO)
-add_executable(vulkan_shadow_demo
-    src/main.cpp
-    src/app.cpp)
-
-target_link_libraries(vulkan_shadow_demo
-    PRIVATE vsd::render glfw imgui nlohmann_json::nlohmann_json)
-vsd_warnings(vulkan_shadow_demo)
-
-# Validation layers default on for Debug builds only.
-target_compile_definitions(vulkan_shadow_demo PRIVATE
-    $<$<CONFIG:Debug>:DEMO_DEBUG=1>)
-endif()
 
 # -------------------------------------------------------------------- examples
 if(VSD_BUILD_EXAMPLES)

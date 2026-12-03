@@ -13,7 +13,7 @@ namespace vsd {
 // allows; Config::lightCount says how many are live. The first
 // Config::shadowLightCount of them each cast an omnidirectional shadow, and
 // they all share one cube-array shadow map, so that is also how many six-face
-// cubes the shadow pass fills every frame. shaders/demo.slang has the same
+// cubes the shadow pass fills every frame. shaders/vsd.slang has the same
 // maximum written out as a literal.
 constexpr uint32_t kMaxLights = 8;
 
@@ -117,7 +117,7 @@ struct Config {
     // Presentation
     uint32_t msaaSamples = 4;      // 1, 2, 4 or 8 (clamped to what the GPU supports)
     bool     vsync       = true;
-    bool     validation  = false;  // -DDEMO_DEBUG flips the default in main()
+    bool     validation  = false;  // the Khronos layer and a debug messenger
     // What the Khronos layer checks beyond the core rules, when `validation`
     // is on. Synchronization validation finds missing dependencies between
     // passes and frames in flight, which the core checks say nothing about.
@@ -129,7 +129,7 @@ struct Config {
     bool     syncValidation = true;
     bool     gpuValidation  = false;
 
-    // Library use. Where the compiled shaders (demo.spv, demo_single.spv and
+    // Library use. Where the compiled shaders (vsd.spv, vsd_single.spv and
     // their .techniques manifests) live; empty searches $VSD_SHADER_DIR, then
     // the build tree they were compiled into, then ./shaders.
     std::string shaderDir;

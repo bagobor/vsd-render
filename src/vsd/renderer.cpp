@@ -118,9 +118,9 @@ std::string shaderDirectory(const std::string& configured) {
     // that ships its own copy of the shaders wants that copy or an error, not a
     // silent fall back to whatever build tree happens to be on disk.
     if (!configured.empty()) {
-        if (fileExists(configured + "/demo.spv")) return configured;
+        if (fileExists(configured + "/vsd.spv")) return configured;
         throw std::runtime_error("Config::shaderDir \"" + configured +
-                                 "\" holds no demo.spv; copy the .spv files from the "
+                                 "\" holds no vsd.spv; copy the .spv files from the "
                                  "build tree's shaders/ directory there");
     }
     if (const char* fromEnv = std::getenv("VSD_SHADER_DIR")) candidates.emplace_back(fromEnv);
@@ -131,10 +131,10 @@ std::string shaderDirectory(const std::string& configured) {
     candidates.emplace_back("build/shaders");
 
     for (const std::string& dir : candidates) {
-        if (fileExists(dir + "/demo.spv")) return dir;
+        if (fileExists(dir + "/vsd.spv")) return dir;
     }
     throw std::runtime_error(
-        "could not locate compiled shaders (demo.spv). Build the 'vsd_shaders' target, "
+        "could not locate compiled shaders (vsd.spv). Build the 'vsd_shaders' target, "
         "or point VSD_SHADER_DIR at the directory holding the .spv files.");
 }
 
@@ -306,7 +306,7 @@ Renderer::Renderer(const Device& device, Swapchain* swapchain, const RenderTarge
     const bool viewsFitMultiview =
         shadowViewCount_ <= std::min(kMaxMultiviewViews, device_.maxMultiviewViewCount());
     shaders_ = std::make_unique<ShaderCatalog>(
-        device_, shaderDirectory(config_.shaderDir) + (deviceHasMultiview ? "/demo.spv" : "/demo_single.spv"));
+        device_, shaderDirectory(config_.shaderDir) + (deviceHasMultiview ? "/vsd.spv" : "/vsd_single.spv"));
 
     // Stage-aware: a module missing the multiview vertex entry point still
     // registers the technique name through the shared fragment stage.
@@ -1608,7 +1608,7 @@ void Renderer::createMaterialResources() {
 
         // Binding 0 is the block and binding slot+1 is that slot's map. The set
         // of bindings is reflected from the shader, but which is which is a
-        // convention the two ends share - stated here, and in demo.slang beside
+        // convention the two ends share - stated here, and in vsd.slang beside
         // the declarations.
         std::array<VkWriteDescriptorSet, MaterialTextures::SlotCount + 1> writes{};
         writes[0]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -2719,7 +2719,7 @@ constexpr float     kFogDensity       = 0.0016f;
 // Frosting reaches full softness at a quarter blur; past that only the radius
 // grows. Ramping rather than switching keeps blur = 0.01 from jumping.
 constexpr float     kFrostRampGain    = 4.0f;
-// Must match kReferenceWhiteNits in shaders/demo.slang: the nits that the
+// Must match kReferenceWhiteNits in shaders/vsd.slang: the nits that the
 // HDR10 encode calls display white, which the screenshot decoder undoes.
 constexpr float     kReferenceWhiteNits = 200.0f;
 constexpr float     kLightMarkerSize  = 0.9f;

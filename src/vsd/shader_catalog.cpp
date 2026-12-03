@@ -83,7 +83,7 @@ constexpr StageName kStageNames[] = {
     {"compute", VK_SHADER_STAGE_COMPUTE_BIT},
 };
 
-// "<dir>/demo.spv" -> "<dir>/demo.techniques"
+// "<dir>/vsd.spv" -> "<dir>/vsd.techniques"
 std::string manifestPathFor(const std::string& spirvPath) {
     const size_t dot = spirvPath.rfind('.');
     const std::string stem =

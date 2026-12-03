@@ -1,6 +1,6 @@
-# Header-only and source dependencies shared by the Vulkan build (the root
-# CMakeLists.txt) and the browser build (web/CMakeLists.txt), so both pin the
-# same versions. Expects FetchContent to be included already.
+# Header-only and source dependencies of vsd::render. A program that builds
+# some of the library's CPU sources itself (vulkan-shadow-demo's browser build)
+# includes this file too, so both pin the same versions.
 
 include(FetchContent)
 
@@ -93,10 +93,10 @@ FetchContent_Declare(meshoptimizer
 FetchContent_MakeAvailable(meshoptimizer)
 endif()
 
-# Dear ImGui, for the in-window controls. It ships no build system of its own,
-# so each build compiles the sources and the backends it needs itself.
-# Only the demo's panel uses it. Callers that need it leave VSD_FETCH_IMGUI
-# unset (the web build) or set it on.
+# Dear ImGui, for vsd/imgui_properties.hpp. It ships no build system of its
+# own, so each user compiles the sources and the backends it needs itself.
+# vsd::render does not use it; callers that do leave VSD_FETCH_IMGUI unset
+# (including this file directly) or set it ON.
 if(NOT DEFINED VSD_FETCH_IMGUI OR VSD_FETCH_IMGUI)
 FetchContent_Declare(imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git

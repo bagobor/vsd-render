@@ -6,7 +6,7 @@
 //     vsd_mesh_viewer                                  # interactive, Esc quits
 //     vsd_mesh_viewer --frames 120 --screenshot out.bmp
 //
-// Nothing here comes from the demo program: no scene file, no ImGui, no App.
+// No scene file and no UI: everything is built in code.
 #include <vsd/camera.hpp>
 #include <vsd/device.hpp>
 #include <vsd/model_builder.hpp>

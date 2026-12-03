@@ -176,7 +176,7 @@ struct Vertex {
     glm::vec4 uv{0.0f, 0.0f, 0.0f, 0.0f};  // xy = TEXCOORD_0, zw = TEXCOORD_1
 };
 
-// Per-instance vertex attributes. Kept in sync with demo.slang's InstanceInput.
+// Per-instance vertex attributes. Kept in sync with vsd.slang's InstanceInput.
 struct InstanceData {
     glm::mat4 model;
     glm::vec4 color;    // rgb = albedo, a = alpha (1 - transparency)

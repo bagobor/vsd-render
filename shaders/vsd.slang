@@ -1,4 +1,4 @@
-// Both rendering techniques for the demo live in this one file.
+// Every rendering technique of vsd::render lives in this one file.
 //
 // Slang allows any number of entry points per module, so the shadow pass and
 // the main scene pass share their vertex-input layout, their instance
