@@ -182,8 +182,13 @@ counts are unchanged and vertex counts can only fall.
 
 What a scene contains decides which passes the renderer builds: transparency,
 frosted glass and refraction each add passes only when some object needs them.
-Adding or removing objects, or making an opaque material transparent, therefore
-means building a new `Renderer` with a new `SceneData`; keep the `Device` and
+Adding or removing objects or materials is `renderer.setScene(newScene)`: it
+waits for the GPU, replaces the meshes, materials, textures and instance
+buffers, and keeps the passes, pipelines, swapchain and every hook set on the
+renderer. It is several times cheaper than building a new `Renderer`. The
+passes depend on the scene, so `setScene()` throws `std::invalid_argument`
+when the new scene differs from the current one in whether any material is
+transparent or frosted; build a new `Renderer` then, keeping the `Device` and
 `Swapchain`.
 
 ## Properties: editing by name
@@ -408,6 +413,30 @@ built for one also draw in the other: a program that rebuilds its renderer for
 a new scene can keep its pipelines. `examples/offscreen` checks that a scene
 draw lands where it should and nowhere else.
 
+### Casting shadows from your own geometry
+
+What the scene draw puts in the world casts no shadow on its own. To make it
+cast, also draw it into the shadow cube maps:
+
+```cpp
+const vsd::Renderer::ShadowDrawTarget st = renderer.shadowDrawTarget();
+// depth-only-style pipelines for st.renderPass, subpass st.subpass, with
+// st.colorAttachmentCount colour attachments of st.colorFormat (write R only,
+// the rest masked off) and depth st.depthFormat, compare LESS, no culling
+renderer.setShadowDraw([&](VkCommandBuffer cmd, const vsd::Renderer::ShadowDrawContext& c) {
+    // c.faceViewProj[v] is face v's view-projection; light v / 6 sits at
+    // c.lightPos[v / 6].xyz with far plane .w. With st.multiview the call
+    // covers every face (c.view == UINT32_MAX, pick the face by gl_ViewIndex);
+    // otherwise it runs once per face with c.view set.
+});
+```
+
+The fragment shader writes `clamp(length(world - lightPos.xyz) / lightPos.w,
+0, 1)` into the first attachment's red channel, which is what the renderer's
+own casters write. The recorder runs after the renderer's casters, only when
+some light casts shadows, with the viewport set to the face.
+`examples/offscreen` checks the call count and the context it gets.
+
 Two more per-program settings go with it: `FrameContext::skyColor` is the
 background and the colour fog fades towards, and `Config::lightMarkers = false`
 hides the small box the renderer draws at each light.
@@ -458,11 +487,12 @@ watches it.
 ## Limits
 
 - Geometry drawn with `setSceneDraw()` is not lit, shadowed or culled by the
-  renderer; it is the recorder's own.
+  renderer; it is the recorder's own. It casts shadows only through
+  `setShadowDraw()`.
 - One render target per renderer: one format, one extent at a time, and either
   a swapchain or caller images, chosen at construction.
 - `recordFrame()` needs the command buffer on a queue of the adopted device's
   graphics family; the renderer does no queue family ownership transfers.
 - Vulkan 1.1, one graphics queue, one renderer per device at a time.
 - Point lights only; at most `vsd::kMaxLights` (`frame_types.hpp`).
-- The scene's material count and texture sets are fixed at construction.
+- The scene's material count and texture sets change only with `setScene()`.
