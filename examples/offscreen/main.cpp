@@ -18,6 +18,8 @@
 //     vsd_offscreen --validation         # with the Khronos validation layer
 //     vsd_offscreen --strict-validation  # ...and fail on any error it reports
 //                                        # (77 when the layer cannot be loaded)
+//     vsd_offscreen --shadow-lights 1    # one shadow light, whose six cube
+//                                        # faces fit one multiview pass
 #include <vsd/camera.hpp>
 #include <vsd/device.hpp>
 #include <vsd/renderer.hpp>
@@ -86,11 +88,14 @@ vsd::SceneData buildScene() {
     return vsd::buildScene("offscreen", objects);
 }
 
+// How many of the two lights cast shadows (--shadow-lights).
+uint32_t gShadowLights = 2;
+
 vsd::Config makeConfig(bool validation) {
     vsd::Config config;
     config.ui               = false;
     config.lightCount       = 2;
-    config.shadowLightCount = 2;
+    config.shadowLightCount = gShadowLights;
     config.validation       = validation;
     return config;
 }
@@ -645,9 +650,13 @@ int main(int argc, char** argv) {
         if (arg == "--validation") validation = true;
         else if (arg == "--strict-validation") validation = strict = true;
         else if (arg == "--out" && i + 1 < argc) outPath = argv[++i];
+        else if (arg == "--shadow-lights" && i + 1 < argc &&
+                 (std::string(argv[i + 1]) == "1" || std::string(argv[i + 1]) == "2"))
+            gShadowLights = argv[++i][0] == '1' ? 1u : 2u;
         else {
             std::cerr << "usage: " << argv[0]
-                      << " [--out frame.bmp] [--validation | --strict-validation]\n";
+                      << " [--out frame.bmp] [--shadow-lights 1|2]"
+                         " [--validation | --strict-validation]\n";
             return 2;
         }
     }

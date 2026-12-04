@@ -72,7 +72,8 @@ public:
     const char* deviceName() const { return properties_.deviceName; }
 
     // VK_KHR_multiview (core since 1.1) lets the shadow pass render all six
-    // cube faces in a single render pass instead of one pass per face.
+    // cube faces in a single render pass instead of one pass per face. Always
+    // false on a CPU device (lavapipe crashes on that pass).
     bool     multiviewSupported() const { return multiviewSupported_; }
     // Per-attachment blend state. Without it every colour attachment of a
     // pipeline must blend identically.

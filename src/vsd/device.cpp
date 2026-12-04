@@ -393,7 +393,11 @@ void Device::readPhysicalDeviceProperties() {
     properties2.pNext = &multiviewProperties;
     vkGetPhysicalDeviceProperties2(physicalDevice_, &properties2);
 
-    multiviewSupported_    = multiviewFeatures.multiview == VK_TRUE;
+    // Not on a CPU device: the multiview shadow pass crashes lavapipe (Mesa 25.2)
+    // on submit, though validation finds nothing. The renderer then draws the
+    // cube faces one pass each.
+    multiviewSupported_    = multiviewFeatures.multiview == VK_TRUE &&
+                          properties_.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
     maxMultiviewViewCount_ = multiviewProperties.maxMultiviewViewCount;
 }
 
